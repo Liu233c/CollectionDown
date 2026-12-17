@@ -1,6 +1,6 @@
 [package]
 name = "collection-down"
-version = "2.1.0"
+version = "2.1.1"
 edition = "2021"
 description = "纯 Rust Windows 原生 WinUI 3 风格 B站收藏集/个性装扮下载工具"
 

@@ -94,7 +94,7 @@ fn draw_search_modal(
         hits.push_blocking(dlg, Action::Noop);
     }
 
-    let scale = 0.95 + 0.05 * p;
+    let scale = if active { 1.05 - 0.05 * p } else { 0.97 + 0.03 * p };
     let guard = gfx.push_transform_opacity(dlg, 0.0, 0.0, scale, scale, dlg.cx(), dlg.cy(), op);
     gfx.draw_popup_shadow(dlg, 10.0, pal, op);
     gfx.fill_round(dlg, 10.0, pal.dialog_bg);
@@ -604,7 +604,7 @@ fn draw_settings_modal(
         hits.push_blocking(dlg, Action::Noop);
     }
 
-    let scale = 0.95 + 0.05 * p;
+    let scale = if active { 1.05 - 0.05 * p } else { 0.97 + 0.03 * p };
     let guard = gfx.push_transform_opacity(dlg, 0.0, 0.0, scale, scale, dlg.cx(), dlg.cy(), op);
     gfx.draw_popup_shadow(dlg, 10.0, pal, op);
     gfx.fill_round(dlg, 10.0, pal.dialog_bg);
@@ -940,7 +940,7 @@ fn draw_lightbox_modal(
         hits.push_blocking(dlg, Action::Noop);
     }
 
-    let scale = 0.94 + 0.06 * p;
+    let scale = if active { 1.05 - 0.05 * p } else { 0.97 + 0.03 * p };
     let guard = gfx.push_transform_opacity(dlg, 0.0, 0.0, scale, scale, dlg.cx(), dlg.cy(), op);
     gfx.draw_popup_shadow(dlg, 10.0, pal, op);
     gfx.fill_round(dlg, 10.0, pal.dialog_bg);
