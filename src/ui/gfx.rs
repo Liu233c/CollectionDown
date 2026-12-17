@@ -2100,6 +2100,10 @@ impl ImageCache {
         self.in_flight.contains(key)
     }
 
+    pub fn is_failed(&self, key: &str) -> bool {
+        self.failed.contains(key)
+    }
+
     pub fn needs_fetch(&self, key: &str) -> bool {
         !key.is_empty()
             && !self.bitmaps.contains_key(key)

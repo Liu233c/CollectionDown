@@ -1,6 +1,7 @@
 use crate::bili::http_client;
 use futures_util::future::join_all;
 use serde_json::Value;
+use std::collections::HashSet;
 use url::Url;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,18 +20,57 @@ impl CollectionKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CardLayoutStyle {
+    Portrait, // 标准竖图 / 方形主图 (2-4 列, cover)
+    Wide,     // 横幅 / 条状图 (1-2 列, contain)
+    Sticker,  // 紧凑方形贴纸 / 图标 (4-7 列, contain)
+    Video,    // 纯视频 (抽卡动画等)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaGroup {
+    Image, // 默认主图（典藏卡/奖励/封面/空间头图/主页背景）
+    Emoji, // 表情包（默认展示）
+    More,  // 更多类型资源（勾选或切到「更多」标签后展示，滚动懒加载）
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MediaCategory {
-    Card,    // 收藏集卡片
-    Reward,  // 任务奖励 / 隐藏
-    Cover,   // 封面图
-    SpaceBg, // 空间头图
-    Skin,    // 个人主页背景
-    Emoji,   // 表情包
+    Card,          // 典藏卡
+    Reward,        // 集齐奖励卡
+    Cover,         // 封面图
+    SpaceBg,       // 空间头图（竖屏 + 横屏）
+    Skin,          // 个人主页背景
+    Emoji,         // 表情包
+    // 更多 - 个性装扮
+    FanCard,       // 粉丝卡片
+    CardBg,        // 评论背景
+    Pendant,       // 头像挂件
+    Loading,       // 加载动画
+    PlayIcon,      // 进度条图标
+    Thumbup,       // 点赞动画
+    SkinUi,        // 主题全套 UI
+    // 更多 - 收藏集
+    CollectChain,  // 阶梯 / 连携集齐奖励
+    CollectReward, // 集齐奖励非卡片项
+    SplashBg,      // 开屏与奖励空间背景
+    UpgradeCover,  // 进阶 / 升级卡封面
+    DrawAnim,      // 抽卡动画
 }
 
 impl MediaCategory {
-    pub fn is_extra(self) -> bool {
-        matches!(self, Self::Cover | Self::Emoji)
+    pub fn group(self) -> MediaGroup {
+        match self {
+            Self::Card | Self::Reward | Self::Cover | Self::SpaceBg | Self::Skin => {
+                MediaGroup::Image
+            }
+            Self::Emoji => MediaGroup::Emoji,
+            _ => MediaGroup::More,
+        }
+    }
+
+    pub fn is_more(self) -> bool {
+        self.group() == MediaGroup::More
     }
 
     pub fn label(self) -> &'static str {
@@ -41,6 +81,18 @@ impl MediaCategory {
             Self::SpaceBg => "空间头图",
             Self::Skin => "主页背景",
             Self::Emoji => "表情包",
+            Self::FanCard => "粉丝卡片",
+            Self::CardBg => "评论背景",
+            Self::Pendant => "头像挂件",
+            Self::Loading => "加载动画",
+            Self::PlayIcon => "进度条",
+            Self::Thumbup => "点赞动画",
+            Self::SkinUi => "主题 UI",
+            Self::CollectChain => "阶梯奖励",
+            Self::CollectReward => "集齐奖励项",
+            Self::SplashBg => "开屏 / 空间背景",
+            Self::UpgradeCover => "进阶卡封面",
+            Self::DrawAnim => "抽卡动画",
         }
     }
 }
@@ -55,7 +107,9 @@ pub struct MediaItem {
     pub has_video: bool,
     pub video_url: Option<String>,
     pub only_video: bool,
+    pub is_animated: bool,
     pub category: MediaCategory,
+    pub style: CardLayoutStyle,
 }
 
 impl MediaItem {
@@ -64,6 +118,8 @@ impl MediaItem {
             "仅视频"
         } else if self.has_video {
             "图片和视频"
+        } else if self.is_animated {
+            "动图"
         } else {
             "仅图片"
         }
@@ -186,7 +242,6 @@ pub async fn parse_url(raw_input: &str) -> Result<ParsedCollection, String> {
         return Err("请输入链接、ID 或选择二维码图片".into());
     }
 
-    // Support direct numeric ID or URL
     let (resolved_url, id) = if trimmed.chars().all(|c| c.is_ascii_digit()) {
         (trimmed.to_string(), trimmed.to_string())
     } else {
@@ -202,7 +257,6 @@ pub async fn parse_url(raw_input: &str) -> Result<ParsedCollection, String> {
             format!("https://{trimmed}")
         };
 
-        // Resolve redirects (e.g. b23.tv short links) without downloading full body
         let final_url = if extract_id_from_url(&target_url).is_some()
             && !target_url.contains("b23.tv")
             && !target_url.contains("bili2233.cn")
@@ -232,7 +286,6 @@ pub async fn parse_url(raw_input: &str) -> Result<ParsedCollection, String> {
         }
     }
 
-    // Try Digital Collection API (收藏集)
     let basic_url = format!("https://api.bilibili.com/x/vas/dlc_act/act/basic?act_id={id}");
     let resp = http_client()
         .get(&basic_url)
@@ -258,8 +311,20 @@ pub async fn parse_url(raw_input: &str) -> Result<ParsedCollection, String> {
         return parse_collection_data(&id, &resolved_url, &basic_json).await;
     }
 
-    // Fallback to Personalization Suit API (个性装扮)
     parse_suit_data(&id, &resolved_url).await
+}
+
+struct PendingItem {
+    name: String,
+    image_url: String,
+    width: u32,
+    height: u32,
+    video_candidates: Vec<String>,
+    direct_video: Option<String>,
+    only_video: bool,
+    is_animated: bool,
+    category: MediaCategory,
+    style: CardLayoutStyle,
 }
 
 async fn parse_collection_data(
@@ -284,19 +349,23 @@ async fn parse_collection_data(
         .cloned()
         .unwrap_or_default();
 
-    struct PendingItem {
-        name: String,
-        image_url: String,
-        width: u32,
-        height: u32,
-        video_candidates: Vec<String>,
-        only_video: bool,
-        category: MediaCategory,
-    }
-
     let mut pending: Vec<PendingItem> = Vec::new();
+    let mut seen_urls: HashSet<String> = HashSet::new();
+    let mut push_unique = |p: PendingItem| {
+        let key = if !p.image_url.is_empty() {
+            p.image_url.clone()
+        } else if let Some(ref dv) = p.direct_video {
+            dv.clone()
+        } else if let Some(fv) = p.video_candidates.first() {
+            fv.clone()
+        } else {
+            return;
+        };
+        if seen_urls.insert(key) {
+            pending.push(p);
+        }
+    };
 
-    // Fetch all lottery details concurrently
     let detail_futs = lottery_list.iter().map(|lottery| {
         let lid = value_to_string(lottery.get("lottery_id"));
         let cover = lottery
@@ -328,14 +397,17 @@ async fn parse_collection_data(
             } else {
                 format!("封面图{cover_idx}")
             };
-            pending.push(PendingItem {
+            push_unique(PendingItem {
                 name: cover_name,
                 image_url: cover,
                 width: 0,
                 height: 0,
                 video_candidates: Vec::new(),
+                direct_video: None,
                 only_video: false,
+                is_animated: false,
                 category: MediaCategory::Cover,
+                style: CardLayoutStyle::Portrait,
             });
         }
 
@@ -346,7 +418,7 @@ async fn parse_collection_data(
             continue;
         };
 
-        // 收藏集卡片
+        // 1. 收藏集卡片 (item_list)
         if let Some(item_list) = d.get("item_list").and_then(|v| v.as_array()) {
             for item in item_list {
                 if let Some(ci) = item.get("card_info") {
@@ -355,19 +427,92 @@ async fn parse_collection_data(
                         .and_then(|v| v.as_str())
                         .map(normalize_bili_url)
                         .unwrap_or_default();
-                    if img.is_empty() {
-                        continue;
-                    }
                     let name = ci
                         .get("card_name")
                         .and_then(|v| v.as_str())
                         .unwrap_or("未命名卡片")
                         .trim()
                         .to_string();
-                    let width = value_to_u32(ci.get("width"));
-                    let height = value_to_u32(ci.get("height"));
-                    let video_candidates = ci
-                        .get("video_list")
+                    if !img.is_empty() {
+                        let width = value_to_u32(ci.get("width"));
+                        let height = value_to_u32(ci.get("height"));
+                        let video_candidates = ci
+                            .get("video_list")
+                            .and_then(|v| v.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|x| x.as_str())
+                                    .map(normalize_bili_url)
+                                    .filter(|s| !s.is_empty())
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_default();
+                        push_unique(PendingItem {
+                            name: name.clone(),
+                            image_url: img,
+                            width,
+                            height,
+                            video_candidates,
+                            direct_video: None,
+                            only_video: false,
+                            is_animated: false,
+                            category: MediaCategory::Card,
+                            style: CardLayoutStyle::Portrait,
+                        });
+                    }
+                    // 进阶 / 升级卡封面
+                    if let Some(up_cover) = ci
+                        .get("meta_info")
+                        .and_then(|m| m.get("upgrade_cover_url"))
+                        .and_then(|v| v.as_str())
+                        .map(normalize_bili_url)
+                        .filter(|s| !s.is_empty())
+                    {
+                        push_unique(PendingItem {
+                            name: format!("{name}·进阶封面"),
+                            image_url: up_cover,
+                            width: 0,
+                            height: 0,
+                            video_candidates: Vec::new(),
+                            direct_video: None,
+                            only_video: false,
+                            is_animated: false,
+                            category: MediaCategory::UpgradeCover,
+                            style: CardLayoutStyle::Portrait,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 2. 集齐奖励 (collect_infos)
+        if let Some(collect_infos) = d
+            .get("collect_list")
+            .and_then(|v| v.get("collect_infos"))
+            .and_then(|v| v.as_array())
+        {
+            for info in collect_infos {
+                let cti = info.get("card_item").and_then(|v| v.get("card_type_info"));
+                let overview = cti
+                    .and_then(|c| c.get("overview_image"))
+                    .and_then(|v| v.as_str())
+                    .map(normalize_bili_url)
+                    .unwrap_or_default();
+
+                if !overview.is_empty() {
+                    let cti = cti.unwrap();
+                    let name = cti
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("任务奖励")
+                        .trim()
+                        .to_string();
+                    let width = value_to_u32(cti.get("width"));
+                    let height = value_to_u32(cti.get("height"));
+                    let video_candidates = cti
+                        .get("content")
+                        .and_then(|v| v.get("animation"))
+                        .and_then(|v| v.get("animation_video_urls"))
                         .and_then(|v| v.as_array())
                         .map(|arr| {
                             arr.iter()
@@ -377,73 +522,208 @@ async fn parse_collection_data(
                                 .collect::<Vec<_>>()
                         })
                         .unwrap_or_default();
-                    pending.push(PendingItem {
-                        name,
-                        image_url: img,
+                    push_unique(PendingItem {
+                        name: name.clone(),
+                        image_url: overview,
                         width,
                         height,
                         video_candidates,
+                        direct_video: None,
                         only_video: false,
-                        category: MediaCategory::Card,
+                        is_animated: false,
+                        category: MediaCategory::Reward,
+                        style: CardLayoutStyle::Portrait,
+                    });
+
+                    // 开屏与奖励空间背景
+                    if let Some(sp) = cti
+                        .get("splash")
+                        .and_then(|s| s.get("resource"))
+                        .and_then(|r| r.get("full_size"))
+                        .and_then(|f| f.get("thumb"))
+                        .and_then(|v| v.as_str())
+                        .map(normalize_bili_url)
+                        .filter(|s| !s.is_empty())
+                    {
+                        push_unique(PendingItem {
+                            name: format!("{name}·开屏图"),
+                            image_url: sp,
+                            width: 0,
+                            height: 0,
+                            video_candidates: Vec::new(),
+                            direct_video: None,
+                            only_video: false,
+                            is_animated: false,
+                            category: MediaCategory::SplashBg,
+                            style: CardLayoutStyle::Portrait,
+                        });
+                    }
+                    if let Some(sb) = cti
+                        .get("space_background")
+                        .and_then(|s| s.get("image"))
+                        .and_then(|i| i.get("default_image"))
+                        .and_then(|v| v.as_str())
+                        .map(normalize_bili_url)
+                        .filter(|s| !s.is_empty())
+                    {
+                        push_unique(PendingItem {
+                            name: format!("{name}·空间背景"),
+                            image_url: sb,
+                            width: 0,
+                            height: 0,
+                            video_candidates: Vec::new(),
+                            direct_video: None,
+                            only_video: false,
+                            is_animated: false,
+                            category: MediaCategory::SplashBg,
+                            style: CardLayoutStyle::Portrait,
+                        });
+                    }
+                } else {
+                    // 非卡片集齐奖励（头像框/勋章/表情包封面/动态表情包封面/主题四件套等）
+                    let rname = info
+                        .get("redeem_item_name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("集齐奖励")
+                        .trim()
+                        .to_string();
+                    let rtype = info
+                        .get("redeem_item_type")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0);
+                    let detail_img = info
+                        .get("redeem_detail_image")
+                        .and_then(|v| v.as_str())
+                        .map(normalize_bili_url)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            info.get("redeem_item_image")
+                                .and_then(|v| v.as_str())
+                                .map(normalize_bili_url)
+                                .filter(|s| !s.is_empty())
+                        })
+                        .unwrap_or_default();
+                    let direct_video = info
+                        .get("redeem_detail_videos")
+                        .and_then(|v| v.as_array())
+                        .and_then(|arr| arr.first())
+                        .and_then(|x| x.as_str())
+                        .map(normalize_bili_url)
+                        .filter(|s| !s.is_empty());
+                    if !detail_img.is_empty() || direct_video.is_some() {
+                        let is_anim = rtype == 15 || detail_img.contains(".webp");
+                        let style = if rtype == 3 {
+                            CardLayoutStyle::Sticker
+                        } else {
+                            CardLayoutStyle::Portrait
+                        };
+                        push_unique(PendingItem {
+                            name: rname,
+                            only_video: detail_img.is_empty() && direct_video.is_some(),
+                            image_url: detail_img,
+                            width: 0,
+                            height: 0,
+                            video_candidates: Vec::new(),
+                            direct_video,
+                            is_animated: is_anim,
+                            category: MediaCategory::CollectReward,
+                            style,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 3. 阶梯 / 连携集齐奖励 (collect_chain)
+        if let Some(chain) = d
+            .get("collect_list")
+            .and_then(|v| v.get("collect_chain"))
+            .and_then(|v| v.as_array())
+        {
+            for cc in chain {
+                let rname = cc
+                    .get("redeem_item_name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("阶梯奖励")
+                    .trim()
+                    .to_string();
+                let rtype = cc
+                    .get("redeem_item_type")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                let detail_img = cc
+                    .get("redeem_detail_image")
+                    .and_then(|v| v.as_str())
+                    .map(normalize_bili_url)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        cc.get("redeem_item_image")
+                            .and_then(|v| v.as_str())
+                            .map(normalize_bili_url)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .unwrap_or_default();
+                let direct_video = cc
+                    .get("redeem_detail_videos")
+                    .and_then(|v| v.as_array())
+                    .and_then(|arr| arr.first())
+                    .and_then(|x| x.as_str())
+                    .map(normalize_bili_url)
+                    .filter(|s| !s.is_empty());
+                if !detail_img.is_empty() || direct_video.is_some() {
+                    let is_anim = rtype == 15 || detail_img.contains(".webp");
+                    push_unique(PendingItem {
+                        name: rname,
+                        only_video: detail_img.is_empty() && direct_video.is_some(),
+                        image_url: detail_img,
+                        width: 0,
+                        height: 0,
+                        video_candidates: Vec::new(),
+                        direct_video,
+                        is_animated: is_anim,
+                        category: MediaCategory::CollectChain,
+                        style: CardLayoutStyle::Portrait,
                     });
                 }
             }
         }
+    }
 
-        // 任务奖励
-        if let Some(collect_infos) = d
-            .get("collect_list")
-            .and_then(|v| v.get("collect_infos"))
-            .and_then(|v| v.as_array())
-        {
-            for info in collect_infos {
-                let cti = info
-                    .get("card_item")
-                    .and_then(|v| v.get("card_type_info"));
-                let Some(cti) = cti else { continue };
-                let img = cti
-                    .get("overview_image")
-                    .and_then(|v| v.as_str())
-                    .map(normalize_bili_url)
-                    .unwrap_or_default();
-                if img.is_empty() {
-                    continue;
+    // 4. 抽卡动画 (animation_info)
+    if let Some(ai) = data.get("animation_info") {
+        for (field, label) in [
+            ("animation_entry_url", "抽卡入场动画"),
+            ("animation_draw_url", "抽卡翻牌动画"),
+        ] {
+            if let Some(obj) = ai.get(field).and_then(|v| v.as_object()) {
+                let mut keys: Vec<&String> = obj.keys().collect();
+                keys.sort();
+                for k in keys {
+                    if let Some(u) = obj
+                        .get(k)
+                        .and_then(|v| v.as_str())
+                        .map(normalize_bili_url)
+                        .filter(|s| !s.is_empty())
+                    {
+                        push_unique(PendingItem {
+                            name: format!("{label} ({k})"),
+                            image_url: String::new(),
+                            width: 0,
+                            height: 0,
+                            video_candidates: Vec::new(),
+                            direct_video: Some(u),
+                            only_video: true,
+                            is_animated: false,
+                            category: MediaCategory::DrawAnim,
+                            style: CardLayoutStyle::Video,
+                        });
+                    }
                 }
-                let name = cti
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("任务奖励")
-                    .trim()
-                    .to_string();
-                let width = value_to_u32(cti.get("width"));
-                let height = value_to_u32(cti.get("height"));
-                let video_candidates = cti
-                    .get("content")
-                    .and_then(|v| v.get("animation"))
-                    .and_then(|v| v.get("animation_video_urls"))
-                    .and_then(|v| v.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|x| x.as_str())
-                            .map(normalize_bili_url)
-                            .filter(|s| !s.is_empty())
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default();
-                pending.push(PendingItem {
-                    name,
-                    image_url: img,
-                    width,
-                    height,
-                    video_candidates,
-                    only_video: false,
-                    category: MediaCategory::Reward,
-                });
             }
         }
     }
 
-    // Probe all video candidate lists concurrently (HEAD / Range: bytes=0-0)
+    // Probe only dynamic card/reward candidate video lists concurrently
     let probe_futs = pending.iter().map(|p| {
         let cands = p.video_candidates.clone();
         async move {
@@ -457,19 +737,24 @@ async fn parse_collection_data(
     let probed_videos = join_all(probe_futs).await;
 
     let mut items = Vec::with_capacity(pending.len());
-    for (idx, (p, vid)) in pending.into_iter().zip(probed_videos).enumerate() {
-        let has_video = !p.video_candidates.is_empty();
-        let fallback_vid = vid.or_else(|| p.video_candidates.into_iter().next());
+    for (idx, (p, probed)) in pending.into_iter().zip(probed_videos).enumerate() {
+        let vid = p
+            .direct_video
+            .or(probed)
+            .or_else(|| p.video_candidates.into_iter().next());
+        let has_video = vid.is_some();
         items.push(MediaItem {
             uid: idx,
             name: p.name,
             image_url: p.image_url,
             width: p.width,
             height: p.height,
-            has_video: has_video && fallback_vid.is_some(),
-            video_url: fallback_vid,
+            has_video,
+            video_url: vid,
             only_video: p.only_video,
+            is_animated: p.is_animated,
             category: p.category,
+            style: p.style,
         });
     }
 
@@ -521,111 +806,122 @@ async fn parse_suit_data(id: &str, resolved_url: &str) -> Result<ParsedCollectio
 
     let suit_items = data.get("suit_items");
     let mut items = Vec::new();
-    let mut uid = 0usize;
+    let mut seen_urls: HashSet<String> = HashSet::new();
+    let mut add_item = |name: String,
+                        image_url: String,
+                        video_url: Option<String>,
+                        only_video: bool,
+                        is_animated: bool,
+                        category: MediaCategory,
+                        style: CardLayoutStyle| {
+        let key = if !image_url.is_empty() {
+            image_url.clone()
+        } else if let Some(ref v) = video_url {
+            v.clone()
+        } else {
+            return;
+        };
+        if !seen_urls.insert(key) {
+            return;
+        }
+        let uid = items.len();
+        items.push(MediaItem {
+            uid,
+            name,
+            image_url,
+            width: 0,
+            height: 0,
+            has_video: video_url.is_some(),
+            video_url,
+            only_video,
+            is_animated,
+            category,
+            style,
+        });
+    };
 
-    // 1. 空间头图 (space_bg)
+    // 1. 空间头图 (space_bg: 竖屏 + 横屏，均默认展示)
     if let Some(space_bgs) = suit_items
         .and_then(|s| s.get("space_bg"))
         .and_then(|v| v.as_array())
     {
         for item in space_bgs {
             if let Some(props) = item.get("properties").and_then(|v| v.as_object()) {
-                let mut pairs: Vec<(String, String)> = props
+                let mut pairs: Vec<(String, bool, String)> = props
                     .iter()
-                    .filter(|(k, _)| k.starts_with("image") && k.ends_with("_portrait"))
                     .filter_map(|(k, v)| {
                         let url = normalize_bili_url(v.as_str()?);
                         if url.is_empty() {
                             return None;
                         }
-                        let suffix = k
+                        if let Some(suf) = k
                             .strip_prefix("image")
                             .and_then(|s| s.strip_suffix("_portrait"))
-                            .unwrap_or("");
-                        Some((suffix.to_string(), url))
+                        {
+                            Some((suf.to_string(), false, url))
+                        } else if let Some(suf) = k
+                            .strip_prefix("image")
+                            .and_then(|s| s.strip_suffix("_landscape"))
+                        {
+                            Some((suf.to_string(), true, url))
+                        } else {
+                            None
+                        }
                     })
                     .collect();
-                pairs.sort_by(|a, b| a.0.len().cmp(&b.0.len()).then_with(|| a.0.cmp(&b.0)));
-                for (suffix, image_url) in pairs {
-                    items.push(MediaItem {
-                        uid,
-                        name: format!("空间头图{suffix}"),
-                        image_url,
-                        width: 0,
-                        height: 0,
-                        has_video: false,
-                        video_url: None,
-                        only_video: false,
-                        category: MediaCategory::SpaceBg,
-                    });
-                    uid += 1;
+                pairs.sort_by(|a, b| {
+                    a.0.len()
+                        .cmp(&b.0.len())
+                        .then_with(|| a.0.cmp(&b.0))
+                        .then_with(|| a.1.cmp(&b.1))
+                });
+                for (suffix, is_land, url) in pairs {
+                    let name = if is_land {
+                        format!("空间头图{suffix}·横屏")
+                    } else {
+                        format!("空间头图{suffix}")
+                    };
+                    add_item(
+                        name,
+                        url,
+                        None,
+                        false,
+                        false,
+                        MediaCategory::SpaceBg,
+                        CardLayoutStyle::Portrait,
+                    );
                 }
             }
         }
     }
 
-    // 2. 个人主页背景 (skin)
+    // 2. 个人主页背景 (skin main, 默认展示)
     if let Some(skins) = suit_items
         .and_then(|s| s.get("skin"))
         .and_then(|v| v.as_array())
     {
         for skin in skins {
             if let Some(props) = skin.get("properties").and_then(|v| v.as_object()) {
-                let sq_bg = props
-                    .get("head_myself_squared_bg")
-                    .and_then(|v| v.as_str())
-                    .map(normalize_bili_url)
-                    .unwrap_or_default();
-                let mp4_bg = props
-                    .get("head_myself_mp4_bg")
-                    .and_then(|v| v.as_str())
-                    .map(normalize_bili_url)
-                    .unwrap_or_default();
-                if !sq_bg.is_empty() && !mp4_bg.is_empty() {
-                    items.push(MediaItem {
-                        uid,
-                        name: "个人主页背景".to_string(),
-                        image_url: sq_bg,
-                        width: 0,
-                        height: 0,
-                        has_video: true,
-                        video_url: Some(mp4_bg),
-                        only_video: false,
-                        category: MediaCategory::Skin,
-                    });
-                    uid += 1;
-                } else if sq_bg.is_empty() && !mp4_bg.is_empty() {
-                    items.push(MediaItem {
-                        uid,
-                        name: "个人主页背景".to_string(),
-                        image_url: String::new(),
-                        width: 0,
-                        height: 0,
-                        has_video: true,
-                        video_url: Some(mp4_bg),
-                        only_video: true,
-                        category: MediaCategory::Skin,
-                    });
-                    uid += 1;
-                } else if !sq_bg.is_empty() && mp4_bg.is_empty() {
-                    items.push(MediaItem {
-                        uid,
-                        name: "个人主页背景".to_string(),
-                        image_url: sq_bg,
-                        width: 0,
-                        height: 0,
-                        has_video: false,
-                        video_url: None,
-                        only_video: false,
-                        category: MediaCategory::Skin,
-                    });
-                    uid += 1;
+                let sq_bg = prop_url(props, "head_myself_squared_bg");
+                let mp4_bg = prop_url(props, "head_myself_mp4_bg");
+                if !sq_bg.is_empty() || !mp4_bg.is_empty() {
+                    let only_vid = sq_bg.is_empty();
+                    let vid = if mp4_bg.is_empty() { None } else { Some(mp4_bg) };
+                    add_item(
+                        "个人主页背景".to_string(),
+                        sq_bg,
+                        vid,
+                        only_vid,
+                        false,
+                        MediaCategory::Skin,
+                        CardLayoutStyle::Portrait,
+                    );
                 }
             }
         }
     }
 
-    // 3. 表情包 (emoji_package)
+    // 3. 表情包 (emoji_package, 默认展示)
     if let Some(pkgs) = suit_items
         .and_then(|s| s.get("emoji_package"))
         .and_then(|v| v.as_array())
@@ -642,24 +938,299 @@ async fn parse_suit_data(id: &str, resolved_url: &str) -> Result<ParsedCollectio
                     if img.is_empty() {
                         continue;
                     }
-                    let name = item
-                        .get("name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("表情")
-                        .trim()
-                        .to_string();
-                    items.push(MediaItem {
-                        uid,
+                    let raw_name = item.get("name").and_then(|v| v.as_str()).unwrap_or("表情");
+                    let name = clean_emoji_name(raw_name);
+                    let is_anim = img.contains(".webp") || img.contains(".gif");
+                    add_item(
                         name,
-                        image_url: img,
-                        width: 0,
-                        height: 0,
-                        has_video: false,
-                        video_url: None,
-                        only_video: false,
-                        category: MediaCategory::Emoji,
-                    });
-                    uid += 1;
+                        img,
+                        None,
+                        false,
+                        is_anim,
+                        MediaCategory::Emoji,
+                        CardLayoutStyle::Sticker,
+                    );
+                }
+            }
+        }
+    }
+
+    // 4. 更多 - 粉丝卡片 (card)
+    if let Some(cards) = suit_items
+        .and_then(|s| s.get("card"))
+        .and_then(|v| v.as_array())
+    {
+        for (idx, c) in cards.iter().enumerate() {
+            let cname = c
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("粉丝卡片{}", idx + 1));
+            if let Some(props) = c.get("properties").and_then(|v| v.as_object()) {
+                let img = prop_url(props, "image");
+                if !img.is_empty() {
+                    add_item(
+                        cname.clone(),
+                        img,
+                        None,
+                        false,
+                        false,
+                        MediaCategory::FanCard,
+                        CardLayoutStyle::Wide,
+                    );
+                }
+                let enh = prop_url(props, "image_enhance");
+                if !enh.is_empty() {
+                    add_item(
+                        format!("{cname}·动图"),
+                        enh,
+                        None,
+                        false,
+                        true,
+                        MediaCategory::FanCard,
+                        CardLayoutStyle::Wide,
+                    );
+                }
+            }
+        }
+    }
+
+    // 5. 更多 - 评论背景 (card_bg)
+    if let Some(bgs) = suit_items
+        .and_then(|s| s.get("card_bg"))
+        .and_then(|v| v.as_array())
+    {
+        for (idx, c) in bgs.iter().enumerate() {
+            let cname = if bgs.len() == 1 {
+                "评论背景".to_string()
+            } else {
+                format!("评论背景{}", idx + 1)
+            };
+            if let Some(props) = c.get("properties").and_then(|v| v.as_object()) {
+                let img = prop_url(props, "image");
+                if !img.is_empty() {
+                    add_item(
+                        cname,
+                        img,
+                        None,
+                        false,
+                        false,
+                        MediaCategory::CardBg,
+                        CardLayoutStyle::Wide,
+                    );
+                }
+            }
+        }
+    }
+
+    // 6. 更多 - 头像挂件 (pendant)
+    if let Some(pends) = suit_items
+        .and_then(|s| s.get("pendant"))
+        .and_then(|v| v.as_array())
+    {
+        for (idx, p) in pends.iter().enumerate() {
+            let pname = if pends.len() == 1 {
+                "头像挂件".to_string()
+            } else {
+                format!("头像挂件{}", idx + 1)
+            };
+            if let Some(props) = p.get("properties").and_then(|v| v.as_object()) {
+                let img = prop_url(props, "image");
+                if !img.is_empty() {
+                    add_item(
+                        pname.clone(),
+                        img,
+                        None,
+                        false,
+                        false,
+                        MediaCategory::Pendant,
+                        CardLayoutStyle::Sticker,
+                    );
+                }
+                let enh = prop_url(props, "image_enhance");
+                if !enh.is_empty() {
+                    add_item(
+                        format!("{pname}·动图"),
+                        enh,
+                        None,
+                        false,
+                        true,
+                        MediaCategory::Pendant,
+                        CardLayoutStyle::Sticker,
+                    );
+                }
+                let gav = prop_url(props, "garb_avatar");
+                if !gav.is_empty() {
+                    add_item(
+                        "挂件示例头像".to_string(),
+                        gav,
+                        None,
+                        false,
+                        false,
+                        MediaCategory::Pendant,
+                        CardLayoutStyle::Sticker,
+                    );
+                }
+            }
+        }
+    }
+
+    // 7. 更多 - 加载动画 (loading)
+    if let Some(loads) = suit_items
+        .and_then(|s| s.get("loading"))
+        .and_then(|v| v.as_array())
+    {
+        for l in loads {
+            if let Some(props) = l.get("properties").and_then(|v| v.as_object()) {
+                let anim = prop_url(props, "loading_url");
+                if !anim.is_empty() {
+                    add_item(
+                        "加载动画".to_string(),
+                        anim,
+                        None,
+                        false,
+                        true,
+                        MediaCategory::Loading,
+                        CardLayoutStyle::Sticker,
+                    );
+                }
+                let frame = prop_url(props, "loading_frame_url");
+                if !frame.is_empty() {
+                    add_item(
+                        "加载动画·序列帧".to_string(),
+                        frame,
+                        None,
+                        false,
+                        false,
+                        MediaCategory::Loading,
+                        CardLayoutStyle::Wide,
+                    );
+                }
+            }
+        }
+    }
+
+    // 8. 更多 - 进度条图标 (play_icon)
+    if let Some(pis) = suit_items
+        .and_then(|s| s.get("play_icon"))
+        .and_then(|v| v.as_array())
+    {
+        for p in pis {
+            if let Some(props) = p.get("properties").and_then(|v| v.as_object()) {
+                for (key, lbl) in [
+                    ("static_icon_image", "进度条图标"),
+                    ("squared_image", "进度条方形图"),
+                    ("drag_left_png", "进度条·左拖"),
+                    ("middle_png", "进度条·居中"),
+                    ("drag_right_png", "进度条·右拖"),
+                ] {
+                    let u = prop_url(props, key);
+                    if !u.is_empty() {
+                        add_item(
+                            lbl.to_string(),
+                            u,
+                            None,
+                            false,
+                            false,
+                            MediaCategory::PlayIcon,
+                            CardLayoutStyle::Sticker,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // 9. 更多 - 点赞动画 (thumbup)
+    if let Some(thumbs) = suit_items
+        .and_then(|s| s.get("thumbup"))
+        .and_then(|v| v.as_array())
+    {
+        for t in thumbs {
+            if let Some(props) = t.get("properties").and_then(|v| v.as_object()) {
+                let prev = prop_url(props, "image_preview");
+                if !prev.is_empty() {
+                    add_item(
+                        "点赞动画预览".to_string(),
+                        prev,
+                        None,
+                        false,
+                        false,
+                        MediaCategory::Thumbup,
+                        CardLayoutStyle::Sticker,
+                    );
+                }
+            }
+        }
+    }
+
+    // 10. 更多 - 主题全套 UI (skin extra)
+    if let Some(skins) = suit_items
+        .and_then(|s| s.get("skin"))
+        .and_then(|v| v.as_array())
+    {
+        for skin in skins {
+            if let Some(props) = skin.get("properties").and_then(|v| v.as_object()) {
+                let cov = prop_url(props, "image_cover");
+                if !cov.is_empty() {
+                    add_item(
+                        "主题封面".to_string(),
+                        cov,
+                        None,
+                        false,
+                        false,
+                        MediaCategory::SkinUi,
+                        CardLayoutStyle::Portrait,
+                    );
+                }
+                for (key, lbl) in [
+                    ("head_bg", "顶栏背景"),
+                    ("head_tab_bg", "顶栏 Tab 背景"),
+                    ("head_myself_bg", "我的页背景"),
+                    ("side_bg", "侧边栏背景"),
+                    ("side_bg_bottom", "侧边栏底图"),
+                    ("tail_bg", "底栏背景"),
+                ] {
+                    let u = prop_url(props, key);
+                    if !u.is_empty() {
+                        add_item(
+                            lbl.to_string(),
+                            u,
+                            None,
+                            false,
+                            false,
+                            MediaCategory::SkinUi,
+                            CardLayoutStyle::Wide,
+                        );
+                    }
+                }
+                for (key, lbl) in [
+                    ("tail_icon_main", "底栏·首页"),
+                    ("tail_icon_selected_main", "底栏·首页选中"),
+                    ("tail_icon_channel", "底栏·分区"),
+                    ("tail_icon_selected_channel", "底栏·分区选中"),
+                    ("tail_icon_dynamic", "底栏·动态"),
+                    ("tail_icon_selected_dynamic", "底栏·动态选中"),
+                    ("tail_icon_myself", "底栏·我的"),
+                    ("tail_icon_selected_myself", "底栏·我的选中"),
+                    ("tail_icon_shop", "底栏·会员购"),
+                    ("tail_icon_selected_shop", "底栏·会员购选中"),
+                    ("tail_icon_pub_btn_bg", "底栏·投稿"),
+                    ("tail_icon_selected_pub_btn_bg", "底栏·投稿选中"),
+                ] {
+                    let u = prop_url(props, key);
+                    if is_decodable_image_url(&u) {
+                        add_item(
+                            lbl.to_string(),
+                            u,
+                            None,
+                            false,
+                            false,
+                            MediaCategory::SkinUi,
+                            CardLayoutStyle::Sticker,
+                        );
+                    }
                 }
             }
         }
@@ -676,6 +1247,26 @@ async fn parse_suit_data(id: &str, resolved_url: &str) -> Result<ParsedCollectio
         resolved_url: resolved_url.to_string(),
         items,
     })
+}
+
+fn is_decodable_image_url(u: &str) -> bool {
+    if u.is_empty() {
+        return false;
+    }
+    let path = u.split('?').next().unwrap_or(u).to_ascii_lowercase();
+    !path.ends_with(".bin")
+        && !path.ends_with(".svga")
+        && !path.ends_with(".json")
+        && !path.ends_with(".zip")
+        && !path.ends_with(".mp4")
+}
+
+fn prop_url(props: &serde_json::Map<String, Value>, key: &str) -> String {
+    props
+        .get(key)
+        .and_then(|v| v.as_str())
+        .map(normalize_bili_url)
+        .unwrap_or_default()
 }
 
 async fn probe_first_working_video(urls: &[String]) -> Option<String> {
@@ -701,7 +1292,6 @@ async fn probe_first_working_video(urls: &[String]) -> Option<String> {
 
 fn extract_id_from_url(url_str: &str) -> Option<String> {
     if let Ok(parsed) = Url::parse(url_str) {
-        // Priority: act_id, item_id, id
         for target_key in ["act_id", "item_id", "id"] {
             for (k, v) in parsed.query_pairs() {
                 if k == target_key && !v.trim().is_empty() {
@@ -709,7 +1299,6 @@ fn extract_id_from_url(url_str: &str) -> Option<String> {
                 }
             }
         }
-        // Check fragment query string as well (e.g. #/...?id=123)
         if let Some(frag) = parsed.fragment() {
             if let Some(id) = extract_id_from_query_slice(frag) {
                 return Some(id);
@@ -757,6 +1346,21 @@ fn value_to_string(v: Option<&Value>) -> String {
     }
 }
 
+fn clean_emoji_name(raw: &str) -> String {
+    let trimmed = raw.trim().trim_start_matches('[').trim_end_matches(']');
+    if let Some((_, after)) = trimmed.rsplit_once('_') {
+        let a = after.trim();
+        if !a.is_empty() {
+            return a.to_string();
+        }
+    }
+    if trimmed.is_empty() {
+        "表情".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 fn value_to_u32(v: Option<&Value>) -> u32 {
     match v {
         Some(Value::Number(n)) => n.as_u64().unwrap_or(0) as u32,
@@ -772,7 +1376,9 @@ mod tests {
     #[test]
     fn extracts_ids_from_various_bili_urls() {
         assert_eq!(
-            extract_id_from_url("https://www.bilibili.com/h5/mall/digital-card/home?act_id=103055&from=share"),
+            extract_id_from_url(
+                "https://www.bilibili.com/h5/mall/digital-card/home?act_id=103055&from=share"
+            ),
             Some("103055".to_string())
         );
         assert_eq!(
@@ -783,5 +1389,12 @@ mod tests {
             extract_id_from_url("https://www.bilibili.com/blackboard/x/foo#/detail?item_id=998877"),
             Some("998877".to_string())
         );
+    }
+
+    #[test]
+    fn cleans_emoji_names() {
+        assert_eq!(clean_emoji_name("[酸柚粥_幸福]"), "幸福");
+        assert_eq!(clean_emoji_name("[明日方舟_摸鱼]"), "摸鱼");
+        assert_eq!(clean_emoji_name("[开心]"), "开心");
     }
 }

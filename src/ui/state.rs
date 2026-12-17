@@ -1,4 +1,6 @@
-use crate::bili::api::{CollectionKind, MediaItem, ParsedCollection, SearchResultItem};
+use crate::bili::api::{
+    CollectionKind, MediaCategory, MediaGroup, MediaItem, ParsedCollection, SearchResultItem,
+};
 use crate::bili::downloader::{DownloadProgressUpdate, DownloadStatus};
 use crate::core::settings;
 use crate::ui::anim::{Curve, GrowlStack, PopupAnim, Tween};
@@ -15,8 +17,8 @@ use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MediaFilter {
     All,
-    WithVideo,
-    ImageOnly,
+    Image,
+    More,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -35,14 +37,14 @@ pub enum ComboKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ToggleId {
     SettingDownloadVideo,
-    SettingDisplayEmoji,
+    SettingDisplayMore,
     SettingCreateSubfolder,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CheckId {
     DownloadVideo,
-    DisplayEmoji,
+    DisplayMore,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,12 +73,13 @@ pub enum Action {
     CardToggleCheck(usize),
     CardPreview(usize),
     SelectAllVisible,
+    ToggleSelectCategory(MediaCategory),
     InvertSelection,
     ClearSelection,
     PickSaveDir,
     OpenSaveDir,
     ToggleDownloadVideo,
-    ToggleDisplayEmoji,
+    ToggleDisplayMore,
     ToggleCreateSubfolder,
     StartDownload,
     CancelDownload,
@@ -201,6 +204,7 @@ pub struct CardPosAnim {
     pub x: Tween,
     pub y: Tween,
     pub w: Tween,
+    pub h: f32,
     pub hover_dy: Tween,
     pub hover_t: Tween,
     pub appear: Tween,
@@ -352,11 +356,12 @@ pub struct AppState {
     pub parse_error: Option<String>,
     pub selected_uids: HashSet<usize>,
     pub inspected_uid: Option<usize>,
-    pub display_emoji_cover: bool,
+    pub display_more_resources: bool,
     pub download_video: bool,
     pub create_subfolder: bool,
     pub media_filter: MediaFilter,
     pub media_filter_indicator: Tween,
+    pub pending_lazy_urls: Vec<(String, u32)>,
     pub card_pos_anims: HashMap<usize, CardPosAnim>,
     pub exiting_cards: Vec<ExitingCard>,
     pub prev_visible_uids: HashSet<usize>,
@@ -366,6 +371,8 @@ pub struct AppState {
     pub card_enter_active: bool,
     pub ring_opacity: Tween,
     pub ring_scale: Tween,
+    pub empty_filter_alpha: Tween,
+    pub empty_filter_was_empty: bool,
 
     // Embedded assets
     pub help_screenshot: Option<ID2D1Bitmap>,
@@ -452,11 +459,12 @@ impl AppState {
             parse_error: None,
             selected_uids: HashSet::new(),
             inspected_uid: None,
-            display_emoji_cover: cfg.display_emoji_default,
+            display_more_resources: cfg.display_more_default,
             download_video: cfg.download_video_default,
             create_subfolder: cfg.create_subfolder,
             media_filter: MediaFilter::All,
             media_filter_indicator: Tween::settled(0.0),
+            pending_lazy_urls: Vec::new(),
             card_pos_anims: HashMap::new(),
             exiting_cards: Vec::new(),
             prev_visible_uids: HashSet::new(),
@@ -466,6 +474,8 @@ impl AppState {
             card_enter_active: false,
             ring_opacity: Tween::settled(0.0),
             ring_scale: Tween::settled(0.86),
+            empty_filter_alpha: Tween::settled(0.0),
+            empty_filter_was_empty: false,
             help_screenshot: None,
             no_image_bmp: None,
             search_keyword: String::new(),
@@ -505,15 +515,10 @@ impl AppState {
         };
         col.items
             .iter()
-            .filter(|item| {
-                if !self.display_emoji_cover && item.category.is_extra() {
-                    return false;
-                }
-                match self.media_filter {
-                    MediaFilter::All => true,
-                    MediaFilter::WithVideo => item.has_video,
-                    MediaFilter::ImageOnly => !item.has_video,
-                }
+            .filter(|item| match self.media_filter {
+                MediaFilter::All => self.display_more_resources || !item.category.is_more(),
+                MediaFilter::Image => item.category.group() == MediaGroup::Image,
+                MediaFilter::More => item.category.group() == MediaGroup::More,
             })
             .collect()
     }

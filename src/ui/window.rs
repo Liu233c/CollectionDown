@@ -178,10 +178,12 @@ pub struct MainWindow {
     img_sem: Arc<Semaphore>,
     dpi: f32,
     dirty: bool,
+    vsync_active: bool,
     last_render_at: Instant,
     last_anim_tick: Instant,
     tracking_leave: bool,
     mouse_down_action: Option<Action>,
+    last_card_click: Option<(usize, Instant)>,
     edit_drag_anchor: u32,
     cloaked: bool,
     mica_enabled: bool,
@@ -363,10 +365,12 @@ impl MainWindow {
             img_sem: Arc::new(Semaphore::new(6)),
             dpi,
             dirty: false,
+            vsync_active: false,
             last_render_at: now - Duration::from_secs(1),
             last_anim_tick: now,
             tracking_leave: false,
             mouse_down_action: None,
+            last_card_click: None,
             edit_drag_anchor: 0,
             cloaked: true,
             mica_enabled,
@@ -638,7 +642,10 @@ impl MainWindow {
 
                     self.mouse_down_action = self.hits.hit_test(lx, ly).cloned();
                     self.st.pressed_action = self.mouse_down_action.clone();
-                    if !matches!(self.mouse_down_action, Some(Action::FocusInput(_))) {
+                    if !matches!(
+                        self.mouse_down_action,
+                        Some(Action::FocusInput(_) | Action::ClearInput(_))
+                    ) {
                         self.edit_host.clear_focus_to_parent();
                     }
                     self.schedule_render();
@@ -918,6 +925,11 @@ impl MainWindow {
 
     fn schedule_render(&mut self) {
         self.dirty = true;
+        if self.vsync_active {
+            // Already paced by DwmFlush VSync; avoid out-of-phase double renders
+            return;
+        }
+        self.vsync_active = true;
         self.vsync.set_active(true);
         if self.last_render_at.elapsed() >= Duration::from_millis(12) {
             self.render();
@@ -999,6 +1011,14 @@ impl MainWindow {
         self.gfx.pop_transform_opacity(page_guard);
         self.gfx.pop_clip();
 
+        // Dispatch viewport-based lazy thumbnail fetches queued during draw
+        if !self.st.pending_lazy_urls.is_empty() {
+            let batch = std::mem::take(&mut self.st.pending_lazy_urls);
+            for (url, max_dim) in batch {
+                self.enqueue_image_fetch(url.clone(), url, max_dim);
+            }
+        }
+
         // 3. Overlays (Search dialog, Settings dialog, Lightbox, ComboBox popup, Growl)
         overlays::draw(
             &mut self.gfx,
@@ -1065,6 +1085,7 @@ impl MainWindow {
             || self.st.any_startup_animating(now)
             || self.st.ring_opacity.is_active(now)
             || self.st.ring_scale.is_active(now)
+            || self.st.empty_filter_alpha.is_active(now)
             || self.st.parsing
             || self.st.search_loading
             || self.st.card_enter_active
@@ -1080,6 +1101,7 @@ impl MainWindow {
             || any_loading_img
             || any_indeterminate_dl;
 
+        self.vsync_active = animating;
         self.vsync.set_active(animating);
     }
 
@@ -1256,8 +1278,8 @@ impl MainWindow {
                     let cur = self.st.media_filter_indicator.value(now);
                     let tgt = match f {
                         MediaFilter::All => 0.0,
-                        MediaFilter::WithVideo => 1.0,
-                        MediaFilter::ImageOnly => 2.0,
+                        MediaFilter::Image => 1.0,
+                        MediaFilter::More => 2.0,
                     };
                     self.st.media_filter = f;
                     self.st.media_filter_indicator =
@@ -1267,7 +1289,33 @@ impl MainWindow {
                     self.st.gallery_scroll_target = 0.0;
                 }
             }
-            Action::CardClick(uid) | Action::CardToggleCheck(uid) => {
+            Action::CardClick(uid) => {
+                self.st.inspected_uid = Some(uid);
+                let is_dbl = self
+                    .last_card_click
+                    .is_some_and(|(prev_uid, t0)| prev_uid == uid && t0.elapsed() <= Duration::from_millis(360));
+                if self.st.selected_uids.contains(&uid) {
+                    self.st.selected_uids.remove(&uid);
+                } else {
+                    self.st.selected_uids.insert(uid);
+                }
+                if is_dbl {
+                    self.last_card_click = None;
+                    let can_preview = self
+                        .st
+                        .parsed
+                        .as_ref()
+                        .and_then(|c| c.items.iter().find(|i| i.uid == uid))
+                        .is_some_and(|i| !i.only_video && !i.image_url.is_empty());
+                    if can_preview {
+                        self.execute_action(Action::CardPreview(uid));
+                    }
+                } else {
+                    self.last_card_click = Some((uid, now));
+                }
+            }
+            Action::CardToggleCheck(uid) => {
+                self.last_card_click = None;
                 self.st.inspected_uid = Some(uid);
                 if self.st.selected_uids.contains(&uid) {
                     self.st.selected_uids.remove(&uid);
@@ -1301,6 +1349,26 @@ impl MainWindow {
                     .collect();
                 for u in uids {
                     self.st.selected_uids.insert(u);
+                }
+            }
+            Action::ToggleSelectCategory(cat) => {
+                let cat_uids: Vec<usize> = self
+                    .st
+                    .visible_media_items()
+                    .into_iter()
+                    .filter(|i| i.category == cat)
+                    .map(|i| i.uid)
+                    .collect();
+                let all_selected = !cat_uids.is_empty()
+                    && cat_uids.iter().all(|u| self.st.selected_uids.contains(u));
+                if all_selected {
+                    for u in cat_uids {
+                        self.st.selected_uids.remove(&u);
+                    }
+                } else {
+                    for u in cat_uids {
+                        self.st.selected_uids.insert(u);
+                    }
                 }
             }
             Action::InvertSelection => {
@@ -1342,11 +1410,10 @@ impl MainWindow {
             Action::ToggleDownloadVideo => {
                 self.st.download_video = !self.st.download_video;
             }
-            Action::ToggleDisplayEmoji => {
-                self.st.display_emoji_cover = !self.st.display_emoji_cover;
+            Action::ToggleDisplayMore => {
+                self.st.display_more_resources = !self.st.display_more_resources;
                 self.st.gallery_layout_dirty = true;
                 self.st.card_enter_active = false;
-                self.prefetch_visible_media_thumbnails();
             }
             Action::ToggleCreateSubfolder => {
                 self.st.create_subfolder = !self.st.create_subfolder;
@@ -1460,12 +1527,12 @@ impl MainWindow {
                     self.st.download_video = next;
                     settings::update(|s| s.download_video_default = next);
                 }
-                ToggleId::SettingDisplayEmoji => {
-                    let next = !settings::get().display_emoji_default;
-                    self.st.display_emoji_cover = next;
+                ToggleId::SettingDisplayMore => {
+                    let next = !settings::get().display_more_default;
+                    self.st.display_more_resources = next;
                     self.st.gallery_layout_dirty = true;
                     self.st.card_enter_active = false;
-                    settings::update(|s| s.display_emoji_default = next);
+                    settings::update(|s| s.display_more_default = next);
                 }
             },
             Action::SettingClearCache => {
@@ -1644,12 +1711,14 @@ impl MainWindow {
         });
     }
 
-    fn prefetch_visible_media_thumbnails(&mut self) {
-        let urls: Vec<String> = self
-            .st
-            .visible_media_items()
-            .into_iter()
-            .filter(|i| !i.only_video && !i.image_url.is_empty())
+    fn prefetch_primary_thumbnails(&mut self) {
+        let Some(ref col) = self.st.parsed else {
+            return;
+        };
+        let urls: Vec<String> = col
+            .items
+            .iter()
+            .filter(|i| !i.category.is_more() && !i.only_video && !i.image_url.is_empty())
             .map(|i| i.image_url.clone())
             .collect();
         for url in urls {
@@ -1696,11 +1765,15 @@ impl MainWindow {
             if !item.only_video && !item.image_url.is_empty() {
                 let ext = pick_image_extension(&item.image_url);
                 let dest = build_unique_path(&target_dir, &item.name, ext, &mut used_names);
+                let display_name = dest
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| format!("{}.{ext}", item.name));
                 let id = self.st.next_task_id;
                 self.st.next_task_id += 1;
                 specs.push(DownloadTaskSpec {
                     id,
-                    display_name: item.name.clone(),
+                    display_name,
                     url: item.image_url.clone(),
                     dest_path: dest,
                     is_video: false,
@@ -1708,13 +1781,21 @@ impl MainWindow {
             }
             if item.has_video && (want_video || item.only_video) {
                 if let Some(ref vurl) = item.video_url {
-                    let vname = format!("{}·视频", item.name);
+                    let vname = if item.only_video {
+                        item.name.clone()
+                    } else {
+                        format!("{}·视频", item.name)
+                    };
                     let dest = build_unique_path(&target_dir, &vname, "mp4", &mut used_names);
+                    let display_name = dest
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| format!("{vname}.mp4"));
                     let id = self.st.next_task_id;
                     self.st.next_task_id += 1;
                     specs.push(DownloadTaskSpec {
                         id,
-                        display_name: vname,
+                        display_name,
                         url: vurl.clone(),
                         dest_path: dest,
                         is_video: true,
@@ -1820,6 +1901,7 @@ impl MainWindow {
     }
 
     fn drain_app_events(&mut self) {
+        let mut uploaded_bitmaps = 0usize;
         while let Ok(ev) = self.evt_rx.try_recv() {
             match ev {
                 AppEvent::QrDecoded(res) => match res {
@@ -1893,6 +1975,18 @@ impl MainWindow {
                             }
                         }
                     }
+                    uploaded_bitmaps += 1;
+                    if uploaded_bitmaps >= 2 {
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(self.hwnd),
+                                WM_APP_EVENT,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                        break;
+                    }
                 }
                 AppEvent::ImageFailed(key) => {
                     self.st.images.mark_failed(&key);
@@ -1948,7 +2042,7 @@ impl MainWindow {
         let first_uid = col
             .items
             .iter()
-            .find(|i| self.st.display_emoji_cover || !i.category.is_extra())
+            .find(|i| !i.category.is_more())
             .or_else(|| col.items.first())
             .map(|i| i.uid);
         self.st.parsed = Some(col);
@@ -1958,6 +2052,9 @@ impl MainWindow {
         self.st.card_pos_anims.clear();
         self.st.exiting_cards.clear();
         self.st.prev_visible_uids.clear();
+        self.st.pending_lazy_urls.clear();
+        self.st.empty_filter_alpha = Tween::settled(0.0);
+        self.st.empty_filter_was_empty = false;
         self.st.last_gallery_cols = 0;
         self.st.gallery_layout_dirty = false;
         self.st.gallery_scroll = 0.0;
@@ -1966,7 +2063,7 @@ impl MainWindow {
         self.st.media_filter_indicator = Tween::settled(0.0);
         self.st.card_enter_start = Instant::now();
         self.st.card_enter_active = true;
-        self.prefetch_visible_media_thumbnails();
+        self.prefetch_primary_thumbnails();
         self.st.growl.push(
             GrowlKind::Success,
             "解析成功",

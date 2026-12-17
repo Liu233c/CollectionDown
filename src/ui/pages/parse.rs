@@ -1,16 +1,42 @@
-use crate::bili::api::MediaItem;
+use crate::bili::api::{CardLayoutStyle, MediaCategory, MediaGroup, MediaItem};
 use crate::bili::downloader::DownloadStatus;
 use crate::core::format_speed;
 use crate::ui::anim::{eval_curve, Curve, Tween};
 use crate::ui::gfx::{progress_ring_elapsed, FontKind, Gfx, Rect, TextAlign, VAlign};
-use crate::ui::state::{Action, AppState, CardPosAnim, CheckId, ExitingCard, HitRegistry, MediaFilter};
+use crate::ui::state::{
+    Action, AppState, CardPosAnim, CheckId, ExitingCard, HitRegistry, MediaFilter,
+};
 use crate::ui::text_input::{InputId, NativeEditHost};
 use crate::ui::theme::{lerp_color, rgba, with_alpha, ThemePalette};
 use crate::ui::widgets::{
     draw_badge, draw_button, draw_checkbox, draw_progress_bar, draw_scrollbar,
     draw_segmented_control, draw_text_box, BtnStyle,
 };
+use std::collections::HashSet;
 use std::time::Instant;
+
+const SECTION_ORDER: &[MediaCategory] = &[
+    MediaCategory::Emoji,
+    MediaCategory::FanCard,
+    MediaCategory::CardBg,
+    MediaCategory::Pendant,
+    MediaCategory::Loading,
+    MediaCategory::PlayIcon,
+    MediaCategory::Thumbup,
+    MediaCategory::SkinUi,
+    MediaCategory::CollectChain,
+    MediaCategory::CollectReward,
+    MediaCategory::SplashBg,
+    MediaCategory::UpgradeCover,
+    MediaCategory::DrawAnim,
+];
+
+const STYLE_ORDER: &[CardLayoutStyle] = &[
+    CardLayoutStyle::Portrait,
+    CardLayoutStyle::Wide,
+    CardLayoutStyle::Sticker,
+    CardLayoutStyle::Video,
+];
 
 pub fn draw(
     gfx: &mut Gfx,
@@ -60,7 +86,7 @@ pub fn draw(
 
     let url_x = div_x + 8.0;
     let url_w = (x + w - url_x - qr_w - parse_w - gap * 2.0).max(120.0);
-    let url_r = Rect::new(url_x, y + 1.0, url_w, bar_h - 2.0);
+    let url_r = Rect::new(url_x, y, url_w, bar_h);
     draw_text_box(
         gfx,
         hits,
@@ -121,6 +147,13 @@ pub fn draw(
     draw_right_sidebar(gfx, st, hits, edit_host, pal, right_area, now);
 }
 
+struct SectionHeader {
+    category: MediaCategory,
+    rel_y: f32,
+    total: usize,
+    selected: usize,
+}
+
 fn draw_left_pane(
     gfx: &mut Gfx,
     st: &mut AppState,
@@ -173,29 +206,29 @@ fn draw_left_pane(
         return;
     }
 
-    // Compact single toolbar strip above gallery
+    // Compact toolbar strip: [全部 | 图片 | 更多]  ...  Title · 已选 X/Y  [全选] [清空]
     let bar_h = 32.0f32;
     let bar = Rect::new(area.x, area.y, area.w, bar_h);
 
     let seg_w = 176.0f32;
     let filter_idx = match st.media_filter {
         MediaFilter::All => 0,
-        MediaFilter::WithVideo => 1,
-        MediaFilter::ImageOnly => 2,
+        MediaFilter::Image => 1,
+        MediaFilter::More => 2,
     };
     draw_segmented_control(
         gfx,
         hits,
         pal,
         Rect::new(bar.x, bar.y, seg_w, bar_h),
-        &["全部", "含视频", "仅图片"],
+        &["全部", "图片", "更多"],
         filter_idx,
         st.media_filter_indicator.value(now),
         st.hover_action.as_ref(),
         &[
             Action::MediaFilterSelect(MediaFilter::All),
-            Action::MediaFilterSelect(MediaFilter::WithVideo),
-            Action::MediaFilterSelect(MediaFilter::ImageOnly),
+            Action::MediaFilterSelect(MediaFilter::Image),
+            Action::MediaFilterSelect(MediaFilter::More),
         ],
     );
 
@@ -235,15 +268,10 @@ fn draw_left_pane(
         4.0,
     );
 
-    // Collection title + selection count in middle
     let mid_x = bar.x + seg_w + 10.0;
     let mid_w = (btn_all.x - mid_x - 6.0).max(0.0);
     if mid_w > 60.0 {
-        let title_prefix = st
-            .parsed
-            .as_ref()
-            .map(|c| c.title.as_str())
-            .unwrap_or("");
+        let title_prefix = st.parsed.as_ref().map(|c| c.title.as_str()).unwrap_or("");
         let label = format!("{title_prefix}  ·  已选 {sel_cnt}/{total_vis}");
         gfx.draw_text(
             &label,
@@ -258,7 +286,7 @@ fn draw_left_pane(
         );
     }
 
-    // Gallery Grid Viewport
+    // Gallery viewport
     let vp = Rect::new(
         area.x,
         bar.bottom() + 8.0,
@@ -268,24 +296,53 @@ fn draw_left_pane(
     hits.gallery_viewport = vp;
 
     let inner_w = vp.w - 10.0;
-    let cols = if inner_w >= 820.0 {
+    let portrait_cols = if inner_w >= 820.0 {
         4
     } else if inner_w >= 540.0 {
         3
     } else {
         2
     };
-    let cgap = 10.0f32;
-    let card_w = (inner_w - cgap * (cols - 1) as f32) / cols as f32;
-    let img_h = (card_w * 0.90).clamp(136.0, 200.0);
-    let foot_h = 46.0f32;
-    let card_h = img_h + foot_h;
+    let wide_cols = if inner_w >= 520.0 { 2 } else { 1 };
+    let sticker_cols = if inner_w >= 860.0 {
+        7
+    } else if inner_w >= 680.0 {
+        6
+    } else if inner_w >= 480.0 {
+        5
+    } else {
+        4
+    };
 
-    // When filter or emoji toggle changed, snapshot any previously visible cards that disappeared
+    let grid_dims = |style: CardLayoutStyle| -> (usize, f32, f32, f32) {
+        match style {
+            CardLayoutStyle::Portrait => {
+                let g = 10.0f32;
+                let w = (inner_w - g * (portrait_cols - 1) as f32) / portrait_cols as f32;
+                let h = (w * 0.90).clamp(136.0, 200.0) + 46.0;
+                (portrait_cols, g, w, h)
+            }
+            CardLayoutStyle::Wide => {
+                let g = 10.0f32;
+                let w = (inner_w - g * (wide_cols - 1) as f32) / wide_cols as f32;
+                (wide_cols, g, w, 82.0 + 36.0)
+            }
+            CardLayoutStyle::Sticker => {
+                let g = 8.0f32;
+                let w = (inner_w - g * (sticker_cols - 1) as f32) / sticker_cols as f32;
+                (sticker_cols, g, w, w + 26.0)
+            }
+            CardLayoutStyle::Video => {
+                let g = 10.0f32;
+                let w = (inner_w - g * (portrait_cols - 1) as f32) / portrait_cols as f32;
+                (portrait_cols, g, w, 84.0 + 42.0)
+            }
+        }
+    };
+
+    // Snapshot exiting cards when filter or checkbox changed
     if st.gallery_layout_dirty && !st.prev_visible_uids.is_empty() {
-        let new_set: std::collections::HashSet<usize> =
-            visible_items.iter().map(|i| i.uid).collect();
-        // Cancel exit for any card that just re-appeared
+        let new_set: HashSet<usize> = visible_items.iter().map(|i| i.uid).collect();
         st.exiting_cards.retain(|c| !new_set.contains(&c.item.uid));
         if let Some(ref col) = st.parsed {
             for &old_uid in &st.prev_visible_uids {
@@ -294,15 +351,16 @@ fn draw_left_pane(
                         if let Some(anim) = st.card_pos_anims.get(&old_uid) {
                             let start_a = anim.appear.value(now).clamp(0.0, 1.0);
                             if start_a > 0.02 {
+                                let (_, _, _, def_h) = grid_dims(item.style);
                                 st.exiting_cards.retain(|c| c.item.uid != old_uid);
                                 st.exiting_cards.push(ExitingCard {
                                     item: item.clone(),
                                     rel_x: anim.x.value(now),
                                     rel_y: anim.y.value(now) + anim.hover_dy.value(now),
                                     w: anim.w.value(now),
-                                    h: card_h,
+                                    h: if anim.h > 10.0 { anim.h } else { def_h },
                                     was_selected: st.selected_uids.contains(&old_uid),
-                                    progress: Tween::new(start_a, 0.0, 0, 190, Curve::FastExit),
+                                    progress: Tween::new(start_a, 0.0, 0, 105, Curve::FastExit),
                                 });
                             }
                         }
@@ -314,7 +372,19 @@ fn draw_left_pane(
     st.exiting_cards
         .retain(|c| c.progress.is_active(now) && c.progress.value(now) > 0.01);
 
-    if visible_items.is_empty() {
+    let is_empty_now = visible_items.is_empty();
+    if st.empty_filter_was_empty != is_empty_now {
+        let cur = st.empty_filter_alpha.value(now);
+        st.empty_filter_was_empty = is_empty_now;
+        st.empty_filter_alpha = if is_empty_now {
+            Tween::new(cur, 1.0, 50, 200, Curve::FluentEaseOut)
+        } else {
+            Tween::new(cur, 0.0, 0, 120, Curve::FastExit)
+        };
+    }
+    let ef_alpha = st.empty_filter_alpha.value(now).clamp(0.0, 1.0);
+
+    if is_empty_now {
         st.prev_visible_uids.clear();
         st.gallery_layout_dirty = false;
         if st.exiting_cards.is_empty() {
@@ -337,14 +407,13 @@ fn draw_left_pane(
                 continue;
             }
             let g = gfx.push_transform_opacity(r, 0.0, 0.0, 1.0, 1.0, r.cx(), r.cy(), p);
-            draw_media_card(
+            dispatch_card(
                 gfx,
                 st,
                 hits,
                 pal,
                 &ec.item,
                 r,
-                ec.h - foot_h,
                 1.0,
                 if ec.was_selected { 1.0 } else { 0.0 },
                 ec.was_selected,
@@ -358,44 +427,149 @@ fn draw_left_pane(
             gfx.pop_transform_opacity(g);
         }
         gfx.pop_clip();
-        gfx.draw_text(
-            "当前筛选条件下没有资源",
-            vp,
-            FontKind::Body,
-            None,
-            pal.text_secondary,
-            TextAlign::Center,
-            VAlign::Center,
-            false,
-            true,
-        );
+        if ef_alpha > 0.01 {
+            gfx.draw_text(
+                "当前筛选条件下没有资源",
+                vp,
+                FontKind::Body,
+                None,
+                with_alpha(pal.text_secondary, ef_alpha),
+                TextAlign::Center,
+                VAlign::Center,
+                false,
+                true,
+            );
+        }
         return;
     }
 
-    let rows = total_vis.div_ceil(cols);
-    let total_h = rows as f32 * (card_h + cgap) + 6.0;
+    // Build target layout across sections & natural aspect-ratio styles
+    let mut targets: Vec<(&MediaItem, f32, f32, f32, f32)> =
+        Vec::with_capacity(visible_items.len());
+    let mut headers: Vec<SectionHeader> = Vec::new();
+    let mut cursor_y = 0.0f32;
+    let hdr_h = 28.0f32;
+
+    fn place_style_run<'a, F>(
+        items: &[&'a MediaItem],
+        style: CardLayoutStyle,
+        grid_dims: &F,
+        cursor_y: &mut f32,
+        targets: &mut Vec<(&'a MediaItem, f32, f32, f32, f32)>,
+    ) where
+        F: Fn(CardLayoutStyle) -> (usize, f32, f32, f32),
+    {
+        if items.is_empty() {
+            return;
+        }
+        let (cols, gap, cw, ch) = grid_dims(style);
+        for (idx, item) in items.iter().enumerate() {
+            let row = idx / cols;
+            let col = idx % cols;
+            targets.push((
+                *item,
+                col as f32 * (cw + gap),
+                *cursor_y + row as f32 * (ch + gap),
+                cw,
+                ch,
+            ));
+        }
+        let rows = items.len().div_ceil(cols);
+        *cursor_y += rows as f32 * ch + rows.saturating_sub(1) as f32 * gap;
+    }
+
+    // Primary artwork group (no header)
+    let primary_items: Vec<&MediaItem> = visible_items
+        .iter()
+        .filter(|i| i.category.group() == MediaGroup::Image)
+        .collect();
+    if !primary_items.is_empty() {
+        place_style_run(
+            &primary_items,
+            CardLayoutStyle::Portrait,
+            &grid_dims,
+            &mut cursor_y,
+            &mut targets,
+        );
+    }
+
+    // Named sections (Emoji + all More categories)
+    for &cat in SECTION_ORDER {
+        let cat_items: Vec<&MediaItem> = visible_items
+            .iter()
+            .filter(|i| i.category == cat)
+            .collect();
+        if cat_items.is_empty() {
+            continue;
+        }
+        if cursor_y > 0.5 {
+            cursor_y += 16.0;
+        }
+        let sel_in_cat = cat_items
+            .iter()
+            .filter(|i| st.selected_uids.contains(&i.uid))
+            .count();
+        headers.push(SectionHeader {
+            category: cat,
+            rel_y: cursor_y,
+            total: cat_items.len(),
+            selected: sel_in_cat,
+        });
+        cursor_y += hdr_h + 6.0;
+
+        let mut first_sub = true;
+        for &style in STYLE_ORDER {
+            let sub: Vec<&MediaItem> = cat_items
+                .iter()
+                .copied()
+                .filter(|i| i.style == style)
+                .collect();
+            if sub.is_empty() {
+                continue;
+            }
+            if !first_sub {
+                cursor_y += 10.0;
+            }
+            first_sub = false;
+            place_style_run(&sub, style, &grid_dims, &mut cursor_y, &mut targets);
+        }
+    }
+
+    let total_h = cursor_y + 12.0;
     st.gallery_scroll_max = (total_h - vp.h).max(0.0);
     st.gallery_scroll = st.gallery_scroll.clamp(0.0, st.gallery_scroll_max);
 
-    let cols_changed = st.last_gallery_cols != 0 && st.last_gallery_cols != cols;
+    let layout_sig = (portrait_cols << 8) | (wide_cols << 4) | sticker_cols;
+    let cols_changed = st.last_gallery_cols != 0 && st.last_gallery_cols != layout_sig;
     let animate_reposition = st.gallery_layout_dirty || cols_changed;
     let had_prev_items = !st.prev_visible_uids.is_empty();
     let mut newly_added_count = 0usize;
 
-    // Pre-update position, appear & check tweens for ALL visible cards (even off-screen ones)
-    // so gliding cards smoothly enter/exit the viewport without snapping.
-    let mut animated_cards: Vec<(Rect, f32, f32, f32)> = Vec::with_capacity(visible_items.len());
-    for (idx, item) in visible_items.iter().enumerate() {
-        let row = idx / cols;
-        let col = idx % cols;
-        let rel_x = col as f32 * (card_w + cgap);
-        let rel_y = row as f32 * (card_h + cgap);
+    // Pre-update position, appear & check tweens for ALL visible cards
+    let mut animated_cards: Vec<(Rect, f32, f32, f32)> = Vec::with_capacity(targets.len());
+    for &(item, rel_x, rel_y, tw, th) in &targets {
         let prelim = Rect::new(
             vp.x + rel_x,
             vp.y + 3.0 + rel_y - st.gallery_scroll,
-            card_w,
-            card_h,
+            tw,
+            th,
         );
+
+        // Viewport-based lazy loading (with 420px lookahead below viewport)
+        if prelim.bottom() >= vp.y - 240.0
+            && prelim.y <= vp.bottom() + 420.0
+            && !item.only_video
+            && !item.image_url.is_empty()
+            && st.images.needs_fetch(&item.image_url)
+        {
+            let max_dim = match item.style {
+                CardLayoutStyle::Wide => 720,
+                CardLayoutStyle::Sticker => 280,
+                _ => 520,
+            };
+            st.pending_lazy_urls.push((item.image_url.clone(), max_dim));
+        }
+
         let card_hovered = !st.has_blocking_overlay()
             && st
                 .mouse_pos
@@ -409,7 +583,8 @@ fn draw_left_pane(
             CardPosAnim {
                 x: Tween::settled(rel_x),
                 y: Tween::settled(rel_y),
-                w: Tween::settled(card_w),
+                w: Tween::settled(tw),
+                h: th,
                 hover_dy: Tween::settled(0.0),
                 hover_t: Tween::settled(0.0),
                 appear: Tween::settled(1.0),
@@ -418,25 +593,26 @@ fn draw_left_pane(
                 was_checked: is_selected,
             }
         });
+        entry.h = th;
 
         if is_newly_revealed {
-            let delay = (newly_added_count.min(10) as u64) * 20;
+            let delay = (newly_added_count.min(12) as u64) * 16;
             newly_added_count += 1;
             entry.x = Tween::settled(rel_x);
             entry.y = Tween::settled(rel_y);
-            entry.w = Tween::settled(card_w);
-            entry.appear = Tween::new(0.0, 1.0, delay, 260, Curve::FluentEaseOut);
+            entry.w = Tween::settled(tw);
+            entry.appear = Tween::new(0.0, 1.0, delay, 240, Curve::FluentEaseOut);
         } else if animate_reposition {
             if (entry.x.to - rel_x).abs() > 0.5
                 || (entry.y.to - rel_y).abs() > 0.5
-                || (entry.w.to - card_w).abs() > 0.5
+                || (entry.w.to - tw).abs() > 0.5
             {
                 let cx = entry.x.value(now);
                 let cy = entry.y.value(now);
                 let cw = entry.w.value(now);
                 entry.x = Tween::new(cx, rel_x, 0, 280, Curve::FluentEaseOut);
                 entry.y = Tween::new(cy, rel_y, 0, 280, Curve::FluentEaseOut);
-                entry.w = Tween::new(cw, card_w, 0, 280, Curve::FluentEaseOut);
+                entry.w = Tween::new(cw, tw, 0, 280, Curve::FluentEaseOut);
             }
         } else {
             if !entry.x.is_active(now) {
@@ -450,9 +626,9 @@ fn draw_left_pane(
                 entry.y.to = rel_y;
             }
             if !entry.w.is_active(now) {
-                entry.w = Tween::settled(card_w);
+                entry.w = Tween::settled(tw);
             } else {
-                entry.w.to = card_w;
+                entry.w.to = tw;
             }
         }
 
@@ -498,15 +674,29 @@ fn draw_left_pane(
         let app = entry.appear.value(now).clamp(0.0, 1.0);
         let ct = entry.check_t.value(now).clamp(0.0, 1.0);
         let ht = entry.hover_t.value(now).clamp(0.0, 1.0);
-        animated_cards.push((Rect::new(ax, ay + (1.0 - app) * 14.0, aw, card_h), app, ct, ht));
+        animated_cards.push((Rect::new(ax, ay + (1.0 - app) * 14.0, aw, th), app, ct, ht));
     }
 
     st.prev_visible_uids = visible_items.iter().map(|i| i.uid).collect();
-    st.last_gallery_cols = cols;
+    st.last_gallery_cols = layout_sig;
     st.gallery_layout_dirty = false;
 
     gfx.push_clip(vp);
-    // Render disappearing cards first (underneath gliding surviving cards)
+    if ef_alpha > 0.01 {
+        gfx.draw_text(
+            "当前筛选条件下没有资源",
+            vp,
+            FontKind::Body,
+            None,
+            with_alpha(pal.text_secondary, ef_alpha),
+            TextAlign::Center,
+            VAlign::Center,
+            false,
+            true,
+        );
+    }
+
+    // Disappearing cards (pure fade-out in place underneath gliding cards)
     for ec in &st.exiting_cards {
         let p = ec.progress.value(now).clamp(0.0, 1.0);
         if p <= 0.01 {
@@ -522,14 +712,13 @@ fn draw_left_pane(
             continue;
         }
         let g = gfx.push_transform_opacity(r, 0.0, 0.0, 1.0, 1.0, r.cx(), r.cy(), p);
-        draw_media_card(
+        dispatch_card(
             gfx,
             st,
             hits,
             pal,
             &ec.item,
             r,
-            ec.h - foot_h,
             1.0,
             if ec.was_selected { 1.0 } else { 0.0 },
             ec.was_selected,
@@ -543,7 +732,53 @@ fn draw_left_pane(
         gfx.pop_transform_opacity(g);
     }
 
-    for (idx, item) in visible_items.iter().enumerate() {
+    // Section headers
+    for hdr in &headers {
+        let hy = vp.y + 3.0 + hdr.rel_y - st.gallery_scroll;
+        if hy + hdr_h < vp.y - 10.0 || hy > vp.bottom() + 10.0 {
+            continue;
+        }
+        let hdr_r = Rect::new(vp.x, hy, inner_w, hdr_h);
+        let title = if hdr.selected > 0 {
+            format!("{} · {}（已选 {}）", hdr.category.label(), hdr.total, hdr.selected)
+        } else {
+            format!("{} · {}", hdr.category.label(), hdr.total)
+        };
+        gfx.draw_text(
+            &title,
+            Rect::new(hdr_r.x + 2.0, hdr_r.y, (hdr_r.w - 76.0).max(80.0), hdr_r.h),
+            FontKind::CaptionStrong,
+            Some(12.5),
+            pal.text_secondary,
+            TextAlign::Left,
+            VAlign::Center,
+            false,
+            true,
+        );
+        let all_sel = hdr.selected == hdr.total && hdr.total > 0;
+        let btn_lbl = if all_sel { "取消全选" } else { "全选" };
+        let bw = if all_sel { 64.0 } else { 44.0 };
+        let btn_r = Rect::new(hdr_r.right() - bw, hdr_r.y + 2.0, bw, 24.0);
+        if btn_r.y >= vp.y && btn_r.bottom() <= vp.bottom() {
+            draw_button(
+                gfx,
+                hits,
+                pal,
+                btn_r,
+                btn_lbl,
+                None,
+                BtnStyle::Subtle,
+                true,
+                st.hover_action.as_ref(),
+                st.pressed_action.as_ref(),
+                Action::ToggleSelectCategory(hdr.category),
+                4.0,
+            );
+        }
+    }
+
+    // Live cards
+    for (idx, &(item, _, _, _, _)) in targets.iter().enumerate() {
         let (mut r, app, ct, card_ht) = animated_cards[idx];
         let mut alpha = app;
         if st.card_enter_active {
@@ -557,7 +792,6 @@ fn draw_left_pane(
         if r.bottom() < vp.y - 40.0 || r.y > vp.bottom() + 40.0 || alpha <= 0.01 {
             continue;
         }
-
         let card_hovered = !st.has_blocking_overlay()
             && st
                 .mouse_pos
@@ -565,14 +799,13 @@ fn draw_left_pane(
         let is_selected = st.selected_uids.contains(&item.uid);
         let is_inspected = st.inspected_uid == Some(item.uid);
 
-        draw_media_card(
+        dispatch_card(
             gfx,
             st,
             hits,
             pal,
             item,
             r,
-            img_h,
             alpha,
             ct,
             is_selected,
@@ -590,14 +823,13 @@ fn draw_left_pane(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_media_card(
+fn dispatch_card(
     gfx: &mut Gfx,
     st: &AppState,
     hits: &mut HitRegistry,
     pal: &ThemePalette,
     item: &MediaItem,
     r: Rect,
-    img_h: f32,
     alpha: f32,
     ct: f32,
     is_selected: bool,
@@ -608,211 +840,652 @@ fn draw_media_card(
     now: Instant,
     interactive: bool,
 ) {
+    match item.style {
+        CardLayoutStyle::Portrait => draw_portrait_card(
+            gfx, st, hits, pal, item, r, alpha, ct, is_selected, card_ht, card_hovered,
+            is_inspected, vp, now, interactive,
+        ),
+        CardLayoutStyle::Wide => draw_wide_card(
+            gfx, st, hits, pal, item, r, alpha, ct, is_selected, card_ht, card_hovered,
+            is_inspected, vp, now, interactive,
+        ),
+        CardLayoutStyle::Sticker => draw_sticker_card(
+            gfx, st, hits, pal, item, r, alpha, ct, is_selected, card_ht, card_hovered,
+            is_inspected, vp, now, interactive,
+        ),
+        CardLayoutStyle::Video => draw_video_card(
+            gfx, st, hits, pal, item, r, alpha, ct, is_selected, card_ht, is_inspected, vp,
+            interactive,
+        ),
+    }
+}
 
-        gfx.draw_card(r, 8.0, pal, true, alpha);
+#[allow(clippy::too_many_arguments)]
+fn draw_card_checkbox(
+    gfx: &Gfx,
+    pal: &ThemePalette,
+    chk_r: Rect,
+    rad: f32,
+    alpha: f32,
+    ct: f32,
+    is_selected: bool,
+    bg_a: f32,
+    border_a: f32,
+    stroke_w: f32,
+    scale_mark: f32,
+) {
+    let pop = if is_selected {
+        1.0 + 0.14 * (std::f32::consts::PI * ct).sin()
+    } else {
+        1.0
+    };
+    let sz = chk_r.w * pop;
+    let anim_chk = Rect::new(chk_r.cx() - sz * 0.5, chk_r.cy() - sz * 0.5, sz, sz);
+    let unchecked_bg = with_alpha(rgba(24, 24, 24, 180), bg_a);
+    let box_bg = lerp_color(unchecked_bg, pal.accent, ct);
+    gfx.fill_round(anim_chk, rad * pop, with_alpha(box_bg, alpha));
+    if ct < 0.99 {
+        gfx.stroke_round(
+            anim_chk,
+            rad * pop,
+            1.15,
+            with_alpha(rgba(255, 255, 255, 235), alpha * border_a * (1.0 - ct)),
+        );
+    }
+    let stroke_p = ((ct - 0.14) / 0.86).clamp(0.0, 1.0);
+    if stroke_p > 0.01 {
+        let cx = anim_chk.cx();
+        let cy = anim_chk.cy();
+        let mc = with_alpha(pal.accent_fg, alpha * stroke_p.min(0.35) / 0.35);
+        let k = pop * scale_mark;
+        let p0 = (cx - 4.0 * k, cy + 0.3 * k);
+        let p1 = (cx - 1.1 * k, cy + 3.0 * k);
+        let p2 = (cx + 4.3 * k, cy - 2.8 * k);
+        let s1 = (stroke_p / 0.38).clamp(0.0, 1.0);
+        let m1 = (p0.0 + (p1.0 - p0.0) * s1, p0.1 + (p1.1 - p0.1) * s1);
+        gfx.draw_line_round(p0, m1, stroke_w, mc);
+        if stroke_p > 0.38 {
+            let s2 = ((stroke_p - 0.38) / 0.62).clamp(0.0, 1.0);
+            let m2 = (p1.0 + (p2.0 - p1.0) * s2, p1.1 + (p2.1 - p1.1) * s2);
+            gfx.draw_line_round(p1, m2, stroke_w, mc);
+        }
+    }
+}
 
-        let img_rect = Rect::new(r.x + 1.0, r.y + 1.0, r.w - 2.0, img_h - 1.0);
-        gfx.fill_round_corners(
+#[allow(clippy::too_many_arguments)]
+fn draw_media_pill(gfx: &mut Gfx, r: Rect, item: &MediaItem, alpha: f32) {
+    if item.has_video {
+        let lbl = if item.only_video { "仅视频" } else { "视频" };
+        let bw = if item.only_video { 50.0 } else { 42.0 };
+        let br = Rect::new(r.x + 7.0, r.y + 7.0, bw, 19.0);
+        gfx.fill_round(br, 4.0, with_alpha(rgba(18, 18, 18, 195), alpha));
+        gfx.draw_glyph(
+            '\u{E768}',
+            Rect::new(br.x + 4.0, br.y, 11.0, br.h),
+            8.0,
+            with_alpha(rgba(255, 255, 255, 245), alpha),
+        );
+        gfx.draw_text(
+            lbl,
+            Rect::new(br.x + 15.0, br.y, br.w - 17.0, br.h),
+            FontKind::CaptionStrong,
+            Some(10.0),
+            with_alpha(rgba(255, 255, 255, 245), alpha),
+            TextAlign::Left,
+            VAlign::Center,
+            false,
+            false,
+        );
+    } else if item.is_animated {
+        let br = Rect::new(r.x + 6.0, r.y + 6.0, 32.0, 17.0);
+        gfx.fill_round(br, 4.0, with_alpha(rgba(18, 18, 18, 185), alpha));
+        gfx.draw_text(
+            "动图",
+            br,
+            FontKind::CaptionStrong,
+            Some(9.5),
+            with_alpha(rgba(255, 255, 255, 245), alpha),
+            TextAlign::Center,
+            VAlign::Center,
+            false,
+            false,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_zoom_btn(
+    gfx: &mut Gfx,
+    st: &AppState,
+    hits: &HitRegistry,
+    uid: usize,
+    prev_r: Rect,
+    icon_sz: f32,
+    alpha: f32,
+    card_ht: f32,
+) {
+    if card_ht <= 0.01 {
+        return;
+    }
+    let pact = Action::CardPreview(uid);
+    let pht = hits.hover_factor(st.hover_action.as_ref(), &pact);
+    let p_scale = 0.88 + 0.12 * card_ht;
+    let pg = gfx.push_transform_opacity(
+        prev_r,
+        0.0,
+        0.0,
+        p_scale,
+        p_scale,
+        prev_r.cx(),
+        prev_r.cy(),
+        alpha * card_ht,
+    );
+    gfx.fill_round(
+        prev_r,
+        4.5,
+        rgba(18, 18, 18, (185.0 + 45.0 * pht).round() as u8),
+    );
+    gfx.draw_glyph('\u{E8A3}', prev_r, icon_sz, rgba(255, 255, 255, 245));
+    gfx.pop_transform_opacity(pg);
+}
+
+fn draw_card_border(gfx: &Gfx, pal: &ThemePalette, r: Rect, alpha: f32, ct: f32, inspected: bool) {
+    if ct > 0.01 {
+        gfx.stroke_round(r, 8.0, 1.9, with_alpha(pal.accent, alpha * ct));
+    } else if inspected {
+        gfx.stroke_round(
+            r,
+            8.0,
+            1.2,
+            with_alpha(pal.control_strong_border, alpha * 0.65),
+        );
+    }
+}
+
+fn push_card_hits(
+    hits: &mut HitRegistry,
+    vp: Rect,
+    r: Rect,
+    chk_r: Rect,
+    prev_r: Option<Rect>,
+    uid: usize,
+    card_hovered: bool,
+) {
+    let vis_top = r.y.max(vp.y);
+    let vis_bot = r.bottom().min(vp.bottom());
+    if vis_bot > vis_top + 4.0 {
+        hits.push(
+            Rect::new(r.x, vis_top, r.w, vis_bot - vis_top),
+            Action::CardClick(uid),
+        );
+        if chk_r.y >= vp.y && chk_r.bottom() <= vp.bottom() {
+            hits.push(chk_r.inset(-3.0), Action::CardToggleCheck(uid));
+        }
+        if card_hovered {
+            if let Some(pr) = prev_r {
+                if pr.y >= vp.y && pr.bottom() <= vp.bottom() {
+                    hits.push(pr, Action::CardPreview(uid));
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_portrait_card(
+    gfx: &mut Gfx,
+    st: &AppState,
+    hits: &mut HitRegistry,
+    pal: &ThemePalette,
+    item: &MediaItem,
+    r: Rect,
+    alpha: f32,
+    ct: f32,
+    is_selected: bool,
+    card_ht: f32,
+    card_hovered: bool,
+    is_inspected: bool,
+    vp: Rect,
+    now: Instant,
+    interactive: bool,
+) {
+    gfx.draw_card(r, 8.0, pal, true, alpha);
+    let img_h = (r.h - 46.0).max(60.0);
+    let img_rect = Rect::new(r.x + 1.0, r.y + 1.0, r.w - 2.0, img_h - 1.0);
+    gfx.fill_round_corners(
+        img_rect,
+        7.0,
+        7.0,
+        0.0,
+        0.0,
+        with_alpha(pal.card_bg_secondary, alpha),
+    );
+
+    if item.only_video {
+        if let Some(ref bmp) = st.no_image_bmp {
+            gfx.draw_bitmap_contain_rounded(bmp, img_rect.inset(12.0), 4.0, alpha * 0.85);
+        } else {
+            gfx.draw_glyph('\u{E714}', img_rect, 28.0, with_alpha(pal.text_tertiary, alpha));
+        }
+    } else if let Some(cached) = st.images.get(&item.image_url) {
+        let fade = (now
+            .saturating_duration_since(cached.inserted_at)
+            .as_secs_f32()
+            / 0.18)
+            .clamp(0.0, 1.0);
+        gfx.draw_bitmap_cover_top_rounded(
+            &cached.bmp,
             img_rect,
             7.0,
-            7.0,
-            0.0,
-            0.0,
-            with_alpha(pal.card_bg_secondary, alpha),
+            alpha * eval_curve(fade, Curve::FluentEaseOut),
         );
-
-        let is_small_emoji = item.category == crate::bili::api::MediaCategory::Emoji
-            || (item.width > 0 && item.height > 0 && item.width <= 420 && item.height <= 420);
-
-        if item.only_video {
-            if let Some(ref bmp) = st.no_image_bmp {
-                gfx.draw_bitmap_contain_rounded(bmp, img_rect.inset(12.0), 4.0, alpha * 0.85);
-            } else {
-                gfx.draw_glyph(
-                    '\u{E714}',
-                    img_rect,
-                    28.0,
-                    with_alpha(pal.text_tertiary, alpha),
-                );
-            }
-        } else if let Some(cached) = st.images.get(&item.image_url) {
-            let fade = (now
-                .saturating_duration_since(cached.inserted_at)
-                .as_secs_f32()
-                / 0.18)
-                .clamp(0.0, 1.0);
-            let img_a = alpha * eval_curve(fade, Curve::FluentEaseOut);
-            if is_small_emoji {
-                gfx.draw_bitmap_contain_rounded(&cached.bmp, img_rect.inset(10.0), 6.0, img_a);
-            } else {
-                gfx.draw_bitmap_cover_top_rounded(&cached.bmp, img_rect, 7.0, img_a);
-            }
-        } else {
-            gfx.draw_progress_ring(
-                img_rect.cx(),
-                img_rect.cy(),
-                10.0,
-                2.0,
-                progress_ring_elapsed(now),
-                with_alpha(pal.accent, alpha * 0.75),
-            );
-        }
-
-        // Top-left video badge
-        if item.has_video {
-            let lbl = if item.only_video { "仅视频" } else { "视频" };
-            let bw = if item.only_video { 50.0 } else { 42.0 };
-            let br = Rect::new(r.x + 7.0, r.y + 7.0, bw, 19.0);
-            gfx.fill_round(br, 4.0, with_alpha(rgba(18, 18, 18, 195), alpha));
-            gfx.draw_glyph(
-                '\u{E768}',
-                Rect::new(br.x + 4.0, br.y, 11.0, br.h),
-                8.0,
-                with_alpha(rgba(255, 255, 255, 245), alpha),
-            );
-            gfx.draw_text(
-                lbl,
-                Rect::new(br.x + 15.0, br.y, br.w - 17.0, br.h),
-                FontKind::CaptionStrong,
-                Some(10.0),
-                with_alpha(rgba(255, 255, 255, 245), alpha),
-                TextAlign::Left,
-                VAlign::Center,
-                false,
-                false,
-            );
-        }
-
-        // Top-right checkbox with smooth WinUI 3 pop + progressive checkmark stroke-draw
-        let chk_r = Rect::new(r.right() - 28.0, r.y + 7.0, 21.0, 21.0);
-        let pop = if is_selected {
-            1.0 + 0.14 * (std::f32::consts::PI * ct).sin()
-        } else {
-            1.0
-        };
-        let draw_sz = chk_r.w * pop;
-        let anim_chk = Rect::new(
-            chk_r.cx() - draw_sz * 0.5,
-            chk_r.cy() - draw_sz * 0.5,
-            draw_sz,
-            draw_sz,
+    } else if st.images.is_failed(&item.image_url) {
+        gfx.draw_glyph(
+            '\u{EB9F}',
+            img_rect,
+            24.0,
+            with_alpha(pal.text_tertiary, alpha * 0.6),
         );
-        let bg_a = 0.50 + 0.38 * card_ht;
-        let unchecked_bg = with_alpha(rgba(24, 24, 24, 180), bg_a);
-        let box_bg = lerp_color(unchecked_bg, pal.accent, ct);
-        gfx.fill_round(anim_chk, 5.0 * pop, with_alpha(box_bg, alpha));
-        if ct < 0.99 {
-            let border_a = (0.55 + 0.45 * card_ht) * (1.0 - ct);
-            gfx.stroke_round(
-                anim_chk,
-                5.0 * pop,
-                1.2,
-                with_alpha(rgba(255, 255, 255, 235), alpha * border_a),
-            );
-        }
-        let stroke_p = ((ct - 0.14) / 0.86).clamp(0.0, 1.0);
-        if stroke_p > 0.01 {
-            let cx = anim_chk.cx();
-            let cy = anim_chk.cy();
-            let mc = with_alpha(pal.accent_fg, alpha * stroke_p.min(0.35) / 0.35);
-            let p0 = (cx - 4.0 * pop, cy + 0.3 * pop);
-            let p1 = (cx - 1.1 * pop, cy + 3.0 * pop);
-            let p2 = (cx + 4.3 * pop, cy - 2.8 * pop);
-            let s1 = (stroke_p / 0.38).clamp(0.0, 1.0);
-            let m1 = (p0.0 + (p1.0 - p0.0) * s1, p0.1 + (p1.1 - p0.1) * s1);
-            gfx.draw_line_round(p0, m1, 1.85, mc);
-            if stroke_p > 0.38 {
-                let s2 = ((stroke_p - 0.38) / 0.62).clamp(0.0, 1.0);
-                let m2 = (p1.0 + (p2.0 - p1.0) * s2, p1.1 + (p2.1 - p1.1) * s2);
-                gfx.draw_line_round(p1, m2, 1.85, mc);
-            }
-        }
-
-        // Hover Lightbox preview icon with smooth ease-in-out fade & subtle scale
-        let prev_r = Rect::new(r.right() - 32.0, img_rect.bottom() - 30.0, 25.0, 25.0);
-        if card_ht > 0.01 && !item.only_video {
-            let pact = Action::CardPreview(item.uid);
-            let pht = hits.hover_factor(st.hover_action.as_ref(), &pact);
-            let p_scale = 0.88 + 0.12 * card_ht;
-            let p_alpha = alpha * card_ht;
-            let pg = gfx.push_transform_opacity(
-                prev_r,
-                0.0,
-                0.0,
-                p_scale,
-                p_scale,
-                prev_r.cx(),
-                prev_r.cy(),
-                p_alpha,
-            );
-            let btn_bg_a = (185.0 + 45.0 * pht).round() as u8;
-            gfx.fill_round(prev_r, 5.0, rgba(18, 18, 18, btn_bg_a));
-            gfx.draw_glyph('\u{E8A3}', prev_r, 11.5, rgba(255, 255, 255, 245));
-            gfx.pop_transform_opacity(pg);
-        }
-
-        // Minimal card footer
-        let fx = r.x + 9.0;
-        let fw = (r.w - 18.0).max(20.0);
-        gfx.draw_text(
-            &item.name,
-            Rect::new(fx, img_rect.bottom() + 4.0, fw, 19.0),
-            FontKind::BodyStrong,
-            Some(12.5),
-            with_alpha(pal.text_primary, alpha),
-            TextAlign::Left,
-            VAlign::Center,
-            false,
-            true,
+    } else {
+        gfx.draw_progress_ring(
+            img_rect.cx(),
+            img_rect.cy(),
+            10.0,
+            2.0,
+            progress_ring_elapsed(now),
+            with_alpha(pal.accent, alpha * 0.75),
         );
-        let dim_str = if item.width > 0 && item.height > 0 {
-            format!("{} × {}", item.width, item.height)
-        } else {
-            item.category.label().to_string()
-        };
+    }
+
+    draw_media_pill(gfx, r, item, alpha);
+    let chk_r = Rect::new(r.right() - 28.0, r.y + 7.0, 21.0, 21.0);
+    draw_card_checkbox(
+        gfx,
+        pal,
+        chk_r,
+        5.0,
+        alpha,
+        ct,
+        is_selected,
+        0.50 + 0.38 * card_ht,
+        0.55 + 0.45 * card_ht,
+        1.85,
+        1.0,
+    );
+
+    let prev_r = Rect::new(r.right() - 32.0, img_rect.bottom() - 30.0, 25.0, 25.0);
+    if !item.only_video {
+        draw_zoom_btn(gfx, st, hits, item.uid, prev_r, 11.5, alpha, card_ht);
+    }
+
+    let fx = r.x + 9.0;
+    let fw = (r.w - 18.0).max(20.0);
+    gfx.draw_text(
+        &item.name,
+        Rect::new(fx, img_rect.bottom() + 4.0, fw, 19.0),
+        FontKind::BodyStrong,
+        Some(12.5),
+        with_alpha(pal.text_primary, alpha),
+        TextAlign::Left,
+        VAlign::Center,
+        false,
+        true,
+    );
+    let dim_str = if item.width > 0 && item.height > 0 {
+        format!("{} × {}", item.width, item.height)
+    } else {
+        item.category.label().to_string()
+    };
+    gfx.draw_text(
+        &dim_str,
+        Rect::new(fx, img_rect.bottom() + 24.0, fw, 16.0),
+        FontKind::Caption,
+        Some(11.0),
+        with_alpha(pal.text_secondary, alpha),
+        TextAlign::Left,
+        VAlign::Center,
+        false,
+        true,
+    );
+
+    draw_card_border(gfx, pal, r, alpha, ct, is_inspected);
+    if interactive {
+        push_card_hits(
+            hits,
+            vp,
+            r,
+            chk_r,
+            if !item.only_video { Some(prev_r) } else { None },
+            item.uid,
+            card_hovered,
+        );
+    }
+}
+
+/// Wide banner / strip card (comment bg, fan card, head_bg, tail_bg, loading sprite sheet)
+#[allow(clippy::too_many_arguments)]
+fn draw_wide_card(
+    gfx: &mut Gfx,
+    st: &AppState,
+    hits: &mut HitRegistry,
+    pal: &ThemePalette,
+    item: &MediaItem,
+    r: Rect,
+    alpha: f32,
+    ct: f32,
+    is_selected: bool,
+    card_ht: f32,
+    card_hovered: bool,
+    is_inspected: bool,
+    vp: Rect,
+    now: Instant,
+    interactive: bool,
+) {
+    gfx.draw_card(r, 8.0, pal, true, alpha);
+    let img_h = (r.h - 36.0).max(48.0);
+    let img_rect = Rect::new(r.x + 1.0, r.y + 1.0, r.w - 2.0, img_h - 1.0);
+    gfx.fill_round_corners(
+        img_rect,
+        7.0,
+        7.0,
+        0.0,
+        0.0,
+        with_alpha(pal.card_bg_secondary, alpha * (0.82 + 0.18 * card_ht)),
+    );
+
+    if let Some(cached) = st.images.get(&item.image_url) {
+        let fade = (now
+            .saturating_duration_since(cached.inserted_at)
+            .as_secs_f32()
+            / 0.18)
+            .clamp(0.0, 1.0);
+        gfx.draw_bitmap_contain_rounded(
+            &cached.bmp,
+            img_rect.inset(8.0),
+            4.0,
+            alpha * eval_curve(fade, Curve::FluentEaseOut),
+        );
+    } else if st.images.is_failed(&item.image_url) {
+        gfx.draw_glyph(
+            '\u{EB9F}',
+            img_rect,
+            20.0,
+            with_alpha(pal.text_tertiary, alpha * 0.6),
+        );
+    } else {
+        gfx.draw_progress_ring(
+            img_rect.cx(),
+            img_rect.cy(),
+            9.0,
+            1.8,
+            progress_ring_elapsed(now),
+            with_alpha(pal.accent, alpha * 0.72),
+        );
+    }
+
+    draw_media_pill(gfx, r, item, alpha);
+    let chk_r = Rect::new(r.right() - 26.0, r.y + 6.0, 20.0, 20.0);
+    draw_card_checkbox(
+        gfx,
+        pal,
+        chk_r,
+        5.0,
+        alpha,
+        ct,
+        is_selected,
+        0.48 + 0.40 * card_ht,
+        0.55 + 0.45 * card_ht,
+        1.75,
+        0.95,
+    );
+
+    let prev_r = Rect::new(r.right() - 28.0, img_rect.bottom() - 26.0, 22.0, 22.0);
+    draw_zoom_btn(gfx, st, hits, item.uid, prev_r, 10.5, alpha, card_ht);
+
+    // Compact single-row footer: name on left, dimensions on right
+    let fy = img_rect.bottom() + 1.0;
+    let fh = (r.bottom() - fy - 1.0).max(20.0);
+    let dim_str = if item.width > 0 && item.height > 0 {
+        format!("{}×{}", item.width, item.height)
+    } else {
+        String::new()
+    };
+    let dw = if dim_str.is_empty() {
+        0.0
+    } else {
+        gfx.measure_text(&dim_str, FontKind::Caption, Some(10.5), 90.0, false)
+            .0
+            .ceil()
+            + 8.0
+    };
+    gfx.draw_text(
+        &item.name,
+        Rect::new(r.x + 10.0, fy, (r.w - 20.0 - dw).max(40.0), fh),
+        FontKind::BodyStrong,
+        Some(12.0),
+        with_alpha(pal.text_primary, alpha),
+        TextAlign::Left,
+        VAlign::Center,
+        false,
+        true,
+    );
+    if !dim_str.is_empty() {
         gfx.draw_text(
             &dim_str,
-            Rect::new(fx, img_rect.bottom() + 24.0, fw, 16.0),
+            Rect::new(r.right() - 10.0 - dw, fy, dw, fh),
             FontKind::Caption,
-            Some(11.0),
+            Some(10.5),
             with_alpha(pal.text_secondary, alpha),
-            TextAlign::Left,
+            TextAlign::Right,
             VAlign::Center,
             false,
-            true,
+            false,
         );
+    }
 
-        if ct > 0.01 {
-            gfx.stroke_round(r, 8.0, 2.0, with_alpha(pal.accent, alpha * ct));
-        } else if is_inspected {
-            gfx.stroke_round(
-                r,
-                8.0,
-                1.2,
-                with_alpha(pal.control_strong_border, alpha * 0.65),
-            );
-        }
+    draw_card_border(gfx, pal, r, alpha, ct, is_inspected);
+    if interactive {
+        push_card_hits(hits, vp, r, chk_r, Some(prev_r), item.uid, card_hovered);
+    }
+}
 
-        if interactive {
-            let vis_top = r.y.max(vp.y);
-            let vis_bot = r.bottom().min(vp.bottom());
-            if vis_bot > vis_top + 4.0 {
-                hits.push(
-                    Rect::new(r.x, vis_top, r.w, vis_bot - vis_top),
-                    Action::CardClick(item.uid),
-                );
-                if chk_r.y >= vp.y && chk_r.bottom() <= vp.bottom() {
-                    hits.push(chk_r.inset(-4.0), Action::CardToggleCheck(item.uid));
-                }
-                if card_hovered
-                    && !item.only_video
-                    && prev_r.y >= vp.y
-                    && prev_r.bottom() <= vp.bottom()
-                {
-                    hits.push(prev_r, Action::CardPreview(item.uid));
-                }
-            }
-        }
+/// Compact square sticker / icon card (emoji, pendant, loading webp, play_icon, thumbup, tail_icon)
+#[allow(clippy::too_many_arguments)]
+fn draw_sticker_card(
+    gfx: &mut Gfx,
+    st: &AppState,
+    hits: &mut HitRegistry,
+    pal: &ThemePalette,
+    item: &MediaItem,
+    r: Rect,
+    alpha: f32,
+    ct: f32,
+    is_selected: bool,
+    card_ht: f32,
+    card_hovered: bool,
+    is_inspected: bool,
+    vp: Rect,
+    now: Instant,
+    interactive: bool,
+) {
+    gfx.draw_card(r, 8.0, pal, true, alpha);
+    let img_h = (r.h - 26.0).max(40.0);
+    let img_rect = Rect::new(r.x + 1.0, r.y + 1.0, r.w - 2.0, img_h - 1.0);
+    gfx.fill_round_corners(
+        img_rect,
+        7.0,
+        7.0,
+        0.0,
+        0.0,
+        with_alpha(pal.card_bg_secondary, alpha * (0.72 + 0.28 * card_ht)),
+    );
+
+    if let Some(cached) = st.images.get(&item.image_url) {
+        let fade = (now
+            .saturating_duration_since(cached.inserted_at)
+            .as_secs_f32()
+            / 0.18)
+            .clamp(0.0, 1.0);
+        gfx.draw_bitmap_contain_rounded(
+            &cached.bmp,
+            img_rect.inset(8.0),
+            4.0,
+            alpha * eval_curve(fade, Curve::FluentEaseOut),
+        );
+    } else if st.images.is_failed(&item.image_url) {
+        gfx.draw_glyph(
+            '\u{EB9F}',
+            img_rect,
+            18.0,
+            with_alpha(pal.text_tertiary, alpha * 0.6),
+        );
+    } else {
+        gfx.draw_progress_ring(
+            img_rect.cx(),
+            img_rect.cy(),
+            8.0,
+            1.6,
+            progress_ring_elapsed(now),
+            with_alpha(pal.accent, alpha * 0.7),
+        );
+    }
+
+    draw_media_pill(gfx, r, item, alpha);
+
+    let chk_r = Rect::new(r.right() - 23.0, r.y + 5.0, 18.0, 18.0);
+    if card_ht.max(ct) > 0.01 {
+        draw_card_checkbox(
+            gfx,
+            pal,
+            chk_r,
+            4.5,
+            alpha,
+            ct,
+            is_selected,
+            0.78 * card_ht,
+            0.85 * card_ht,
+            1.65,
+            0.85,
+        );
+    }
+
+    let prev_r = Rect::new(r.right() - 25.0, img_rect.bottom() - 24.0, 20.0, 20.0);
+    draw_zoom_btn(gfx, st, hits, item.uid, prev_r, 9.5, alpha, card_ht);
+
+    gfx.draw_text(
+        &item.name,
+        Rect::new(r.x + 5.0, img_rect.bottom() + 2.0, (r.w - 10.0).max(16.0), 22.0),
+        FontKind::Caption,
+        Some(11.5),
+        with_alpha(pal.text_primary, alpha),
+        TextAlign::Center,
+        VAlign::Center,
+        false,
+        true,
+    );
+
+    draw_card_border(gfx, pal, r, alpha, ct, is_inspected);
+    if interactive {
+        push_card_hits(hits, vp, r, chk_r, Some(prev_r), item.uid, card_hovered);
+    }
+}
+
+/// Pure video tile (draw animations / video-only assets)
+#[allow(clippy::too_many_arguments)]
+fn draw_video_card(
+    gfx: &mut Gfx,
+    _st: &AppState,
+    hits: &mut HitRegistry,
+    pal: &ThemePalette,
+    item: &MediaItem,
+    r: Rect,
+    alpha: f32,
+    ct: f32,
+    is_selected: bool,
+    card_ht: f32,
+    is_inspected: bool,
+    vp: Rect,
+    interactive: bool,
+) {
+    gfx.draw_card(r, 8.0, pal, true, alpha);
+    let img_h = (r.h - 42.0).max(48.0);
+    let img_rect = Rect::new(r.x + 1.0, r.y + 1.0, r.w - 2.0, img_h - 1.0);
+    let tile_bg = if pal.is_dark {
+        rgba(18, 22, 28, 210)
+    } else {
+        rgba(232, 238, 246, 220)
+    };
+    gfx.fill_round_corners(img_rect, 7.0, 7.0, 0.0, 0.0, with_alpha(tile_bg, alpha));
+
+    gfx.fill_circle(
+        img_rect.cx(),
+        img_rect.cy(),
+        18.0 + 1.5 * card_ht,
+        with_alpha(pal.accent, alpha * (0.18 + 0.14 * card_ht)),
+    );
+    gfx.draw_glyph(
+        '\u{E768}',
+        Rect::new(img_rect.cx() - 8.0, img_rect.cy() - 9.0, 18.0, 18.0),
+        14.0,
+        with_alpha(pal.accent_text, alpha),
+    );
+
+    let br = Rect::new(r.x + 7.0, r.y + 7.0, 36.0, 18.0);
+    gfx.fill_round(br, 4.0, with_alpha(rgba(18, 18, 18, 195), alpha));
+    gfx.draw_text(
+        "MP4",
+        br,
+        FontKind::CaptionStrong,
+        Some(9.5),
+        with_alpha(rgba(255, 255, 255, 245), alpha),
+        TextAlign::Center,
+        VAlign::Center,
+        false,
+        false,
+    );
+
+    let chk_r = Rect::new(r.right() - 26.0, r.y + 6.0, 20.0, 20.0);
+    draw_card_checkbox(
+        gfx,
+        pal,
+        chk_r,
+        5.0,
+        alpha,
+        ct,
+        is_selected,
+        0.50 + 0.38 * card_ht,
+        0.55 + 0.45 * card_ht,
+        1.75,
+        0.95,
+    );
+
+    gfx.draw_text(
+        &item.name,
+        Rect::new(r.x + 9.0, img_rect.bottom() + 4.0, (r.w - 18.0).max(20.0), 18.0),
+        FontKind::BodyStrong,
+        Some(12.0),
+        with_alpha(pal.text_primary, alpha),
+        TextAlign::Left,
+        VAlign::Center,
+        false,
+        true,
+    );
+    gfx.draw_text(
+        item.category.label(),
+        Rect::new(r.x + 9.0, img_rect.bottom() + 22.0, (r.w - 18.0).max(20.0), 15.0),
+        FontKind::Caption,
+        Some(10.5),
+        with_alpha(pal.text_secondary, alpha),
+        TextAlign::Left,
+        VAlign::Center,
+        false,
+        true,
+    );
+
+    draw_card_border(gfx, pal, r, alpha, ct, is_inspected);
+    if interactive {
+        push_card_hits(hits, vp, r, chk_r, None, item.uid, false);
+    }
 }
 
 fn draw_minimal_empty(
@@ -952,7 +1625,7 @@ fn draw_right_sidebar(
             .0
             + 12.0)
             .max(46.0);
-        let (tbg, tfg) = if item.has_video {
+        let (tbg, tfg) = if item.has_video || item.is_animated {
             (
                 with_alpha(pal.accent, if pal.is_dark { 0.22 } else { 0.14 }),
                 pal.accent_text,
@@ -1009,7 +1682,6 @@ fn draw_right_sidebar(
         );
     }
 
-    // Subtle divider
     gfx.draw_line(
         (ix, top_r.y + 66.0),
         (top_r.right() - 12.0, top_r.y + 66.0),
@@ -1018,7 +1690,6 @@ fn draw_right_sidebar(
         false,
     );
 
-    // Save directory
     gfx.draw_text(
         "保存目录",
         Rect::new(ix, top_r.y + 74.0, iw, 18.0),
@@ -1060,7 +1731,6 @@ fn draw_right_sidebar(
         4.0,
     );
 
-    // 2 core checkboxes (with the exact same WinUI 3 pop + checkmark draw-in animation)
     let has_video = st.selected_has_any_video();
     let dl_vid_checked = st.download_video && has_video;
     let dl_vid_ct = st.checkbox_anim_value(CheckId::DownloadVideo, dl_vid_checked, now);
@@ -1077,22 +1747,21 @@ fn draw_right_sidebar(
         st.pressed_action.as_ref(),
         Action::ToggleDownloadVideo,
     );
-    let emoji_ct = st.checkbox_anim_value(CheckId::DisplayEmoji, st.display_emoji_cover, now);
+    let more_ct = st.checkbox_anim_value(CheckId::DisplayMore, st.display_more_resources, now);
     draw_checkbox(
         gfx,
         hits,
         pal,
         Rect::new(ix, top_r.y + 166.0, iw, 26.0),
-        st.display_emoji_cover,
-        emoji_ct,
+        st.display_more_resources,
+        more_ct,
         true,
-        "显示表情包 / 封面图",
+        "显示更多类型资源",
         st.hover_action.as_ref(),
         st.pressed_action.as_ref(),
-        Action::ToggleDisplayEmoji,
+        Action::ToggleDisplayMore,
     );
 
-    // Primary Download / Cancel button
     let btn_r = Rect::new(ix, top_r.bottom() - 44.0, iw, 32.0);
     if st.downloading_batch {
         draw_button(
@@ -1132,7 +1801,7 @@ fn draw_right_sidebar(
         );
     }
 
-    // Card 2: Download Progress Queue (fills remaining height)
+    // Card 2: Download Progress Queue (shows file extensions)
     let prog_y = top_r.bottom() + gap;
     let prog_h = (area.bottom() - prog_y).max(100.0);
     let prog_r = Rect::new(area.x, prog_y, area.w, prog_h);

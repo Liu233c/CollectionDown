@@ -349,6 +349,7 @@ fn draw_search_modal(
                 x: Tween::settled(rel_x),
                 y: Tween::settled(rel_y),
                 w: Tween::settled(card_w),
+                h: card_h,
                 hover_dy: Tween::settled(0.0),
                 hover_t: Tween::settled(0.0),
                 appear: Tween::settled(1.0),

@@ -577,7 +577,12 @@ pub fn draw_text_box(
     }
 
     hits.push(
-        Rect::new(rect.x, rect.y, (rect.w - right_reserve + 4.0).max(10.0), rect.h),
+        Rect::new(
+            rect.x,
+            rect.y,
+            (rect.w - right_reserve - 2.0).max(10.0),
+            rect.h,
+        ),
         focus_act,
     );
 }
