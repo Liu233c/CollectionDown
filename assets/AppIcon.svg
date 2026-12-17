@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="biliBlue" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#00AEEC"/>
+      <stop offset="100%" stop-color="#0095D9"/>
+    </linearGradient>
+  </defs>
+  <!-- Left & right antennae -->
+  <line x1="68" y1="24" x2="104" y2="60" stroke="url(#biliBlue)" stroke-width="26" stroke-linecap="round"/>
+  <line x1="188" y1="24" x2="152" y2="60" stroke="url(#biliBlue)" stroke-width="26" stroke-linecap="round"/>
+  <!-- Outer rounded TV frame -->
+  <rect x="22" y="72" width="212" height="150" rx="34" ry="34" fill="none" stroke="url(#biliBlue)" stroke-width="28" stroke-linejoin="round"/>
+  <!-- Cute vertical pill eyes -->
+  <rect x="76" y="120" width="26" height="46" rx="13" fill="url(#biliBlue)"/>
+  <rect x="154" y="120" width="26" height="46" rx="13" fill="url(#biliBlue)"/>
+</svg>
