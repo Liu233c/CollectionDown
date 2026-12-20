@@ -4,13 +4,28 @@
       <stop offset="0%" stop-color="#00AEEC"/>
       <stop offset="100%" stop-color="#0095D9"/>
     </linearGradient>
+    <linearGradient id="badgeBlue" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#00A4EB"/>
+      <stop offset="100%" stop-color="#0078D4"/>
+    </linearGradient>
+    <mask id="tvCutout">
+      <rect x="0" y="0" width="256" height="256" fill="#FFFFFF"/>
+      <circle cx="198" cy="198" r="58" fill="#000000"/>
+    </mask>
   </defs>
-  <!-- Left & right antennae -->
-  <line x1="68" y1="24" x2="104" y2="60" stroke="url(#biliBlue)" stroke-width="26" stroke-linecap="round"/>
-  <line x1="188" y1="24" x2="152" y2="60" stroke="url(#biliBlue)" stroke-width="26" stroke-linecap="round"/>
-  <!-- Outer rounded TV frame -->
-  <rect x="22" y="72" width="212" height="150" rx="34" ry="34" fill="none" stroke="url(#biliBlue)" stroke-width="28" stroke-linejoin="round"/>
-  <!-- Cute vertical pill eyes -->
-  <rect x="76" y="120" width="26" height="46" rx="13" fill="url(#biliBlue)"/>
-  <rect x="154" y="120" width="26" height="46" rx="13" fill="url(#biliBlue)"/>
+  <g mask="url(#tvCutout)">
+    <!-- Left & right antennae -->
+    <line x1="62" y1="16" x2="96" y2="50" stroke="url(#biliBlue)" stroke-width="25" stroke-linecap="round"/>
+    <line x1="176" y1="16" x2="142" y2="50" stroke="url(#biliBlue)" stroke-width="25" stroke-linecap="round"/>
+    <!-- Outer rounded TV frame -->
+    <rect x="16" y="60" width="206" height="144" rx="32" ry="32" fill="none" stroke="url(#biliBlue)" stroke-width="27" stroke-linejoin="round"/>
+    <!-- Cute vertical pill eyes -->
+    <rect x="69" y="102" width="25" height="42" rx="12.5" fill="url(#biliBlue)"/>
+    <rect x="144" y="102" width="25" height="42" rx="12.5" fill="url(#biliBlue)"/>
+  </g>
+  <!-- Bottom-right download badge -->
+  <circle cx="198" cy="198" r="48" fill="url(#badgeBlue)"/>
+  <line x1="198" y1="170" x2="198" y2="202" stroke="#FFFFFF" stroke-width="11" stroke-linecap="round"/>
+  <polyline points="180,188 198,205 216,188" fill="none" stroke="#FFFFFF" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/>
+  <line x1="178" y1="221" x2="218" y2="221" stroke="#FFFFFF" stroke-width="10.5" stroke-linecap="round"/>
 </svg>
