@@ -236,8 +236,8 @@ fn draw_left_pane(
     let total_vis = visible_items.len();
     let sel_cnt = st.selected_uids.len();
 
-    let btn_clear = Rect::new(bar.right() - 46.0, bar.y + 1.0, 46.0, 30.0);
-    let btn_all = Rect::new(btn_clear.x - 50.0, bar.y + 1.0, 46.0, 30.0);
+    let btn_clear = Rect::new(bar.right() - 48.0, bar.y, 48.0, 32.0);
+    let btn_all = Rect::new(btn_clear.x - 52.0, bar.y, 48.0, 32.0);
 
     draw_button(
         gfx,
@@ -273,17 +273,34 @@ fn draw_left_pane(
     if mid_w > 60.0 {
         let title_prefix = st.parsed.as_ref().map(|c| c.title.as_str()).unwrap_or("");
         let label = format!("{title_prefix}  ·  已选 {sel_cnt}/{total_vis}");
+        let raw_w = gfx
+            .measure_text(&label, FontKind::Caption, None, mid_w, false)
+            .0;
+        let target_w = raw_w.min(mid_w);
+        if !st.summary_text_w_init {
+            st.summary_text_w = Tween::settled(target_w);
+            st.summary_text_w_init = true;
+        } else if (target_w - st.summary_text_w.to).abs() > 0.5 {
+            let cur = st.summary_text_w.value(now);
+            st.summary_text_w = Tween::new(cur, target_w, 0, 220, Curve::FluentEaseOut);
+        }
+        let cur_w = st.summary_text_w.value(now).clamp(1.0, mid_w);
+        let clip_r = Rect::new(mid_x, bar.y, mid_w, bar.h);
+        let draw_x = clip_r.right() - cur_w;
+        let draw_w = raw_w.max(cur_w).min(mid_w);
+        gfx.push_clip(clip_r);
         gfx.draw_text(
             &label,
-            Rect::new(mid_x, bar.y, mid_w, bar.h),
+            Rect::new(draw_x, bar.y, draw_w, bar.h),
             FontKind::Caption,
             None,
             pal.text_secondary,
-            TextAlign::Right,
+            TextAlign::Left,
             VAlign::Center,
             false,
-            true,
+            raw_w > mid_w - 0.5,
         );
+        gfx.pop_clip();
     }
 
     // Gallery viewport
@@ -819,7 +836,14 @@ fn draw_left_pane(
     }
     gfx.pop_clip();
 
-    draw_scrollbar(gfx, pal, vp, st.gallery_scroll, st.gallery_scroll_max);
+    draw_scrollbar(
+        gfx,
+        pal,
+        vp,
+        st.gallery_scroll,
+        st.gallery_scroll_max,
+        st.mouse_pos,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1995,5 +2019,6 @@ fn draw_right_sidebar(
         list_vp,
         st.inspector_dl_scroll,
         st.inspector_dl_scroll_max,
+        st.mouse_pos,
     );
 }

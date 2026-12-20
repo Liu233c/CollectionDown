@@ -1,5 +1,6 @@
 use crate::bili::http_client;
 use crate::ui::theme::{with_alpha, ThemePalette};
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -26,14 +27,16 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET,
     D2D1_BITMAP_PROPERTIES, D2D1_BITMAP_PROPERTIES1, D2D1_BRUSH_PROPERTIES, D2D1_CAP_STYLE_ROUND,
     D2D1_DASH_STYLE_CUSTOM, D2D1_DEBUG_LEVEL_NONE, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE,
-    D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_OPTIONS, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_GAMMA_2_2, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_OPTIONS1_NONE,
-    D2D1_LAYER_PARAMETERS1, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_LINE_JOIN_ROUND,
-    D2D1_PRIMITIVE_BLEND_COPY, D2D1_PRIMITIVE_BLEND_SOURCE_OVER, D2D1_PROPERTY_TYPE_ENUM,
-    D2D1_PROPERTY_TYPE_FLOAT, D2D1_PROPERTY_TYPE_VECTOR4, D2D1_ROUNDED_RECT,
-    D2D1_SHADOW_OPTIMIZATION_QUALITY, D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION,
-    D2D1_SHADOW_PROP_COLOR, D2D1_SHADOW_PROP_OPTIMIZATION, D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+    D2D1_DRAW_TEXT_OPTIONS_NO_SNAP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_OPTIONS,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_INTERPOLATION_MODE_CUBIC,
+    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_INTERPOLATION_MODE_LINEAR,
+    D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_LINE_JOIN_ROUND, D2D1_PRIMITIVE_BLEND_COPY, D2D1_PRIMITIVE_BLEND_SOURCE_OVER,
+    D2D1_PROPERTY_TYPE_ENUM, D2D1_PROPERTY_TYPE_FLOAT, D2D1_PROPERTY_TYPE_VECTOR4,
+    D2D1_ROUNDED_RECT, D2D1_SHADOW_OPTIMIZATION_QUALITY,
+    D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION, D2D1_SHADOW_PROP_COLOR,
+    D2D1_SHADOW_PROP_OPTIMIZATION, D2D1_STROKE_STYLE_PROPERTIES,
     D2D1_SWEEP_DIRECTION_CLOCKWISE,
 };
 use windows::Win32::Graphics::Direct3D::{
@@ -47,7 +50,8 @@ use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, IDWriteInlineObject,
     IDWriteTextFormat, IDWriteTextLayout, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL,
     DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-    DWRITE_HIT_TEST_METRICS, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+    DWRITE_HIT_TEST_METRICS, DWRITE_LINE_SPACING_METHOD_UNIFORM,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
     DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_TRIMMING,
     DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
@@ -99,6 +103,14 @@ pub struct TransformOpacityGuard {
     prev_transform: Matrix3x2,
     changed_transform: bool,
     layer: Option<ID2D1Layer>,
+    offscreen: Option<OffscreenScaleState>,
+}
+
+struct OffscreenScaleState {
+    prev_target: Option<ID2D1Image>,
+    bmp: ID2D1Bitmap1,
+    local_transform: Matrix3x2,
+    opacity: f32,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -216,6 +228,11 @@ pub struct Gfx {
     formats: HashMap<(u8, u16), IDWriteTextFormat>,
     text_layout_cache: HashMap<TextLayoutKey, (IDWriteTextLayout, f32, f32)>,
     tl_geo_cache: HashMap<(u32, u32, u32), ID2D1PathGeometry>,
+    corners_geo_cache: RefCell<HashMap<(u32, u32, u16, u16, u16, u16), ID2D1PathGeometry>>,
+    elev_stops_cache: RefCell<HashMap<(u8, bool), ID2D1GradientStopCollection>>,
+    offscreen_scale_bmp: RefCell<Option<(ID2D1Bitmap1, u32, u32, u32)>>,
+    offscreen_active: Cell<bool>,
+    transform_depth: Cell<u32>,
     shadow_baked_dark: Option<bool>,
     shadow_card_r8: Option<ShadowSlice>,
     shadow_card_r4: Option<ShadowSlice>,
@@ -223,6 +240,7 @@ pub struct Gfx {
     ellipsis_trim: IDWriteInlineObject,
     ui_font_text: &'static str,
     ui_font_display: &'static str,
+    ui_font_small: &'static str,
     pub dpi: f32,
     pub width_px: u32,
     pub height_px: u32,
@@ -332,6 +350,12 @@ impl Gfx {
         } else {
             ui_font_text
         };
+        let ui_font_small = if has_font("Segoe UI Variable Small") {
+            "Segoe UI Variable Small"
+        } else {
+            ui_font_text
+        };
+
         let base_fmt = create_text_format(&dwrite, ui_font_text, 14.0, false)?;
         let ellipsis_trim = unsafe { dwrite.CreateEllipsisTrimmingSign(&base_fmt)? };
         let brush = unsafe {
@@ -385,6 +409,11 @@ impl Gfx {
             formats: HashMap::new(),
             text_layout_cache: HashMap::new(),
             tl_geo_cache: HashMap::new(),
+            corners_geo_cache: RefCell::new(HashMap::new()),
+            elev_stops_cache: RefCell::new(HashMap::new()),
+            offscreen_scale_bmp: RefCell::new(None),
+            offscreen_active: Cell::new(false),
+            transform_depth: Cell::new(0),
             shadow_baked_dark: None,
             shadow_card_r8: None,
             shadow_card_r4: None,
@@ -392,6 +421,7 @@ impl Gfx {
             ellipsis_trim,
             ui_font_text,
             ui_font_display,
+            ui_font_small,
             dpi,
             width_px,
             height_px,
@@ -450,6 +480,7 @@ impl Gfx {
         }
         self.width_px = w;
         self.height_px = h;
+        *self.offscreen_scale_bmp.borrow_mut() = None;
         unsafe {
             self.dc.SetTarget(None);
             self.swap_chain.ResizeBuffers(
@@ -839,84 +870,125 @@ impl Gfx {
         self.stroke_round(r, rad, 1.0, pal.flyout_border);
     }
 
+    fn get_or_create_elev_stops(
+        &self,
+        kind: u8,
+        is_dark: bool,
+        pal: Option<&ThemePalette>,
+    ) -> Option<ID2D1GradientStopCollection> {
+        let key = (kind, is_dark);
+        if let Some(hit) = self.elev_stops_cache.borrow().get(&key) {
+            return Some(hit.clone());
+        }
+        let stops_vec: Vec<D2D1_GRADIENT_STOP> = match kind {
+            1 => {
+                if is_dark {
+                    vec![
+                        D2D1_GRADIENT_STOP {
+                            position: 0.0,
+                            color: crate::ui::theme::rgba(0xFF, 0xFF, 0xFF, 0x14),
+                        },
+                        D2D1_GRADIENT_STOP {
+                            position: 0.90,
+                            color: crate::ui::theme::rgba(0xFF, 0xFF, 0xFF, 0x14),
+                        },
+                        D2D1_GRADIENT_STOP {
+                            position: 1.0,
+                            color: crate::ui::theme::rgba(0x00, 0x00, 0x00, 0x24),
+                        },
+                    ]
+                } else {
+                    vec![
+                        D2D1_GRADIENT_STOP {
+                            position: 0.0,
+                            color: crate::ui::theme::rgba(0xFF, 0xFF, 0xFF, 0x14),
+                        },
+                        D2D1_GRADIENT_STOP {
+                            position: 0.90,
+                            color: crate::ui::theme::rgba(0xFF, 0xFF, 0xFF, 0x14),
+                        },
+                        D2D1_GRADIENT_STOP {
+                            position: 1.0,
+                            color: crate::ui::theme::rgba(0x00, 0x00, 0x00, 0x66),
+                        },
+                    ]
+                }
+            }
+            2 => {
+                let p = pal?;
+                vec![
+                    D2D1_GRADIENT_STOP {
+                        position: 0.00,
+                        color: p.control_border,
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 0.93,
+                        color: p.control_border,
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 0.97,
+                        color: p.textbox_bottom_border,
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 1.00,
+                        color: p.textbox_bottom_border,
+                    },
+                ]
+            }
+            _ => {
+                if is_dark {
+                    vec![
+                        D2D1_GRADIENT_STOP {
+                            position: 0.0,
+                            color: crate::ui::theme::rgba(0xFF, 0xFF, 0xFF, 0x18),
+                        },
+                        D2D1_GRADIENT_STOP {
+                            position: 0.11,
+                            color: crate::ui::theme::rgba(0xFF, 0xFF, 0xFF, 0x12),
+                        },
+                        D2D1_GRADIENT_STOP {
+                            position: 1.0,
+                            color: crate::ui::theme::rgba(0xFF, 0xFF, 0xFF, 0x12),
+                        },
+                    ]
+                } else {
+                    vec![
+                        D2D1_GRADIENT_STOP {
+                            position: 0.0,
+                            color: crate::ui::theme::rgba(0x00, 0x00, 0x00, 0x0F),
+                        },
+                        D2D1_GRADIENT_STOP {
+                            position: 0.89,
+                            color: crate::ui::theme::rgba(0x00, 0x00, 0x00, 0x0F),
+                        },
+                        D2D1_GRADIENT_STOP {
+                            position: 1.0,
+                            color: crate::ui::theme::rgba(0x00, 0x00, 0x00, 0x29),
+                        },
+                    ]
+                }
+            }
+        };
+        let coll: ID2D1GradientStopCollection = unsafe {
+            ID2D1RenderTarget::CreateGradientStopCollection(
+                &self.dc,
+                &stops_vec,
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            )
+            .ok()?
+        };
+        self.elev_stops_cache.borrow_mut().insert(key, coll.clone());
+        Some(coll)
+    }
+
     fn create_vertical_elevation_brush(
         &self,
         r: Rect,
         accent: bool,
         is_dark: bool,
     ) -> Option<ID2D1Brush> {
-        let stops = if accent {
-            if is_dark {
-                [
-                    D2D1_GRADIENT_STOP {
-                        position: 0.0,
-                        color: crate::ui::theme::rgba(0xFF, 0xFF, 0xFF, 0x14),
-                    },
-                    D2D1_GRADIENT_STOP {
-                        position: 0.90,
-                        color: crate::ui::theme::rgba(0xFF, 0xFF, 0xFF, 0x14),
-                    },
-                    D2D1_GRADIENT_STOP {
-                        position: 1.0,
-                        color: crate::ui::theme::rgba(0x00, 0x00, 0x00, 0x24),
-                    },
-                ]
-            } else {
-                [
-                    D2D1_GRADIENT_STOP {
-                        position: 0.0,
-                        color: crate::ui::theme::rgba(0xFF, 0xFF, 0xFF, 0x14),
-                    },
-                    D2D1_GRADIENT_STOP {
-                        position: 0.90,
-                        color: crate::ui::theme::rgba(0xFF, 0xFF, 0xFF, 0x14),
-                    },
-                    D2D1_GRADIENT_STOP {
-                        position: 1.0,
-                        color: crate::ui::theme::rgba(0x00, 0x00, 0x00, 0x66),
-                    },
-                ]
-            }
-        } else if is_dark {
-            [
-                D2D1_GRADIENT_STOP {
-                    position: 0.0,
-                    color: crate::ui::theme::rgba(0xFF, 0xFF, 0xFF, 0x18),
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 0.11,
-                    color: crate::ui::theme::rgba(0xFF, 0xFF, 0xFF, 0x12),
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 1.0,
-                    color: crate::ui::theme::rgba(0xFF, 0xFF, 0xFF, 0x12),
-                },
-            ]
-        } else {
-            [
-                D2D1_GRADIENT_STOP {
-                    position: 0.0,
-                    color: crate::ui::theme::rgba(0x00, 0x00, 0x00, 0x0F),
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 0.89,
-                    color: crate::ui::theme::rgba(0x00, 0x00, 0x00, 0x0F),
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 1.0,
-                    color: crate::ui::theme::rgba(0x00, 0x00, 0x00, 0x29),
-                },
-            ]
-        };
-        let coll: ID2D1GradientStopCollection = unsafe {
-            ID2D1RenderTarget::CreateGradientStopCollection(
-                &self.dc,
-                &stops,
-                D2D1_GAMMA_2_2,
-                D2D1_EXTEND_MODE_CLAMP,
-            )
-            .ok()?
-        };
+        let coll = self.get_or_create_elev_stops(if accent { 1 } else { 0 }, is_dark, None)?;
         let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
             startPoint: pt(r.x, r.y),
             endPoint: pt(r.x, r.bottom().max(r.y + 1.0)),
@@ -938,32 +1010,7 @@ impl Gfx {
         if r.w <= 0.0 || r.h <= 0.0 {
             return;
         }
-        let stops = [
-            D2D1_GRADIENT_STOP {
-                position: 0.00,
-                color: pal.control_border,
-            },
-            D2D1_GRADIENT_STOP {
-                position: 0.93,
-                color: pal.control_border,
-            },
-            D2D1_GRADIENT_STOP {
-                position: 0.97,
-                color: pal.textbox_bottom_border,
-            },
-            D2D1_GRADIENT_STOP {
-                position: 1.00,
-                color: pal.textbox_bottom_border,
-            },
-        ];
-        if let Ok(coll) = unsafe {
-            ID2D1RenderTarget::CreateGradientStopCollection(
-                &self.dc,
-                &stops,
-                D2D1_GAMMA_2_2,
-                D2D1_EXTEND_MODE_CLAMP,
-            )
-        } {
+        if let Some(coll) = self.get_or_create_elev_stops(2, pal.is_dark, Some(pal)) {
             let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
                 startPoint: pt(r.x, r.y),
                 endPoint: pt(r.x, r.bottom().max(r.y + 1.0)),
@@ -1011,15 +1058,21 @@ impl Gfx {
                 }
             } else {
                 let ir = r.inset(0.5);
-                if let Some(geo) = self.create_corners_geo(
-                    ir,
+                if let Some(geo) = self.get_or_create_corners_geo(
+                    ir.w,
+                    ir.h,
                     (corners.0 - 0.5).max(0.0),
                     (corners.1 - 0.5).max(0.0),
                     (corners.2 - 0.5).max(0.0),
                     (corners.3 - 0.5).max(0.0),
                 ) {
+                    let mut prev = Matrix3x2::identity();
                     unsafe {
+                        self.dc.GetTransform(&mut prev);
+                        let combined = mul_m32(&Matrix3x2::translation(ir.x, ir.y), &prev);
+                        self.dc.SetTransform(&combined);
                         self.dc.DrawGeometry(&geo, &brush, 1.0, None);
+                        self.dc.SetTransform(&prev);
                     }
                 }
             }
@@ -1037,6 +1090,35 @@ impl Gfx {
                 r, corners.0, corners.1, corners.2, corners.3, 1.0, fallback,
             );
         }
+    }
+
+    fn get_or_create_corners_geo(
+        &self,
+        w: f32,
+        h: f32,
+        tl: f32,
+        tr: f32,
+        br: f32,
+        bl: f32,
+    ) -> Option<ID2D1PathGeometry> {
+        let key = (
+            (w * 4.0).round().max(1.0) as u32,
+            (h * 4.0).round().max(1.0) as u32,
+            (tl * 4.0).round().clamp(0.0, 65000.0) as u16,
+            (tr * 4.0).round().clamp(0.0, 65000.0) as u16,
+            (br * 4.0).round().clamp(0.0, 65000.0) as u16,
+            (bl * 4.0).round().clamp(0.0, 65000.0) as u16,
+        );
+        if let Some(g) = self.corners_geo_cache.borrow().get(&key) {
+            return Some(g.clone());
+        }
+        let geo = self.create_corners_geo(Rect::new(0.0, 0.0, w, h), tl, tr, br, bl)?;
+        let mut cache = self.corners_geo_cache.borrow_mut();
+        if cache.len() >= 128 {
+            cache.clear();
+        }
+        cache.insert(key, geo.clone());
+        Some(geo)
     }
 
     fn create_corners_geo(
@@ -1127,10 +1209,15 @@ impl Gfx {
         if c.a <= 0.001 || r.w <= 0.0 || r.h <= 0.0 {
             return;
         }
-        if let Some(geo) = self.create_corners_geo(r, tl, tr, br, bl) {
+        if let Some(geo) = self.get_or_create_corners_geo(r.w, r.h, tl, tr, br, bl) {
             let b = self.set_brush(c);
+            let mut prev = Matrix3x2::identity();
             unsafe {
+                self.dc.GetTransform(&mut prev);
+                let combined = mul_m32(&Matrix3x2::translation(r.x, r.y), &prev);
+                self.dc.SetTransform(&combined);
                 self.dc.FillGeometry(&geo, b, None);
+                self.dc.SetTransform(&prev);
             }
         }
     }
@@ -1150,16 +1237,22 @@ impl Gfx {
         }
         let ins = width * 0.5;
         let ir = r.inset(ins);
-        if let Some(geo) = self.create_corners_geo(
-            ir,
+        if let Some(geo) = self.get_or_create_corners_geo(
+            ir.w,
+            ir.h,
             (tl - ins).max(0.0),
             (tr - ins).max(0.0),
             (br - ins).max(0.0),
             (bl - ins).max(0.0),
         ) {
             let b = self.set_brush(c);
+            let mut prev = Matrix3x2::identity();
             unsafe {
+                self.dc.GetTransform(&mut prev);
+                let combined = mul_m32(&Matrix3x2::translation(ir.x, ir.y), &prev);
+                self.dc.SetTransform(&combined);
                 self.dc.DrawGeometry(&geo, b, width, None);
+                self.dc.SetTransform(&prev);
             }
         }
     }
@@ -1274,6 +1367,41 @@ impl Gfx {
         }
     }
 
+    fn get_or_create_offscreen_scale_bmp(&self) -> Option<ID2D1Bitmap1> {
+        let dpi_q = (self.dpi * 10.0).round() as u32;
+        if let Some((ref bmp, bw, bh, bd)) = *self.offscreen_scale_bmp.borrow() {
+            if bw == self.width_px && bh == self.height_px && bd == dpi_q {
+                return Some(bmp.clone());
+            }
+        }
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: self.dpi,
+            dpiY: self.dpi,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+            ..Default::default()
+        };
+        let bmp = unsafe {
+            self.dc
+                .CreateBitmap(
+                    D2D_SIZE_U {
+                        width: self.width_px.max(1),
+                        height: self.height_px.max(1),
+                    },
+                    None,
+                    0,
+                    &props,
+                )
+                .ok()?
+        };
+        *self.offscreen_scale_bmp.borrow_mut() =
+            Some((bmp.clone(), self.width_px, self.height_px, dpi_q));
+        Some(bmp)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn push_transform_opacity(
         &self,
@@ -1290,11 +1418,50 @@ impl Gfx {
         unsafe {
             self.dc.GetTransform(&mut prev);
         }
-        let changed_transform = dx.abs() > 0.01
-            || dy.abs() > 0.01
-            || (sx - 1.0).abs() > 0.0005
-            || (sy - 1.0).abs() > 0.0005;
+        let has_scale = (sx - 1.0).abs() > 0.0005 || (sy - 1.0).abs() > 0.0005;
+        let changed_transform = dx.abs() > 0.01 || dy.abs() > 0.01 || has_scale;
+        let op = opacity.clamp(0.0, 1.0);
+
+        // Render scaled modals/popups at crisp 1:1 into an offscreen bitmap and composite with GPU scaling
+        // (matches WinUI 3 Composition Visual scaling — eliminates DirectWrite glyph re-hinting jitter).
+        if has_scale && !self.offscreen_active.get() && self.transform_depth.get() == 0 {
+            if let Some(bmp) = self.get_or_create_offscreen_scale_bmp() {
+                let prev_target = unsafe { self.dc.GetTarget().ok() };
+                let local = Matrix3x2 {
+                    M11: sx,
+                    M12: 0.0,
+                    M21: 0.0,
+                    M22: sy,
+                    M31: pivot_x * (1.0 - sx) + dx,
+                    M32: pivot_y * (1.0 - sy) + dy,
+                };
+                self.offscreen_active.set(true);
+                unsafe {
+                    self.dc.SetTarget(&bmp);
+                    self.dc.SetTransform(&Matrix3x2::identity());
+                    self.dc.Clear(Some(&D2D1_COLOR_F {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 0.0,
+                    }));
+                }
+                return TransformOpacityGuard {
+                    prev_transform: prev,
+                    changed_transform: false,
+                    layer: None,
+                    offscreen: Some(OffscreenScaleState {
+                        prev_target,
+                        bmp,
+                        local_transform: local,
+                        opacity: op,
+                    }),
+                };
+            }
+        }
+
         if changed_transform {
+            self.transform_depth.set(self.transform_depth.get() + 1);
             let local = Matrix3x2 {
                 M11: sx,
                 M12: 0.0,
@@ -1308,7 +1475,6 @@ impl Gfx {
                 self.dc.SetTransform(&combined);
             }
         }
-        let op = opacity.clamp(0.0, 1.0);
         let layer = if op < 0.999 {
             if let Ok(l) = unsafe { self.dc.CreateLayer(None) } {
                 let padded = Rect::new(
@@ -1341,16 +1507,44 @@ impl Gfx {
             prev_transform: prev,
             changed_transform,
             layer,
+            offscreen: None,
         }
     }
 
     pub fn pop_transform_opacity(&self, guard: TransformOpacityGuard) {
+        if let Some(off) = guard.offscreen {
+            self.offscreen_active.set(false);
+            let (lw, lh) = self.logical_size();
+            let dst = D2D_RECT_F {
+                left: 0.0,
+                top: 0.0,
+                right: lw,
+                bottom: lh,
+            };
+            let combined = mul_m32(&off.local_transform, &guard.prev_transform);
+            unsafe {
+                self.dc.SetTarget(off.prev_target.as_ref());
+                self.dc.SetTransform(&combined);
+                self.dc.DrawBitmap(
+                    &off.bmp,
+                    Some(&dst),
+                    off.opacity,
+                    D2D1_INTERPOLATION_MODE_LINEAR,
+                    None,
+                    None,
+                );
+                self.dc.SetTransform(&guard.prev_transform);
+            }
+            return;
+        }
         if guard.layer.is_some() {
             unsafe {
                 self.dc.PopLayer();
             }
         }
         if guard.changed_transform {
+            self.transform_depth
+                .set(self.transform_depth.get().saturating_sub(1));
             unsafe {
                 self.dc.SetTransform(&guard.prev_transform);
             }
@@ -1417,14 +1611,15 @@ impl Gfx {
     fn text_format(&mut self, kind: FontKind, custom_size: Option<f32>) -> IDWriteTextFormat {
         let disp = self.ui_font_display;
         let body = self.ui_font_text;
+        let small = self.ui_font_small;
         let (family, default_sz, bold) = match kind {
             FontKind::Title => (disp, 28.0, true),
             FontKind::TitleSmall => (disp, 22.0, true),
             FontKind::Subtitle => (disp, 18.0, true),
             FontKind::Body => (body, 14.0, false),
             FontKind::BodyStrong => (body, 14.0, true),
-            FontKind::Caption => (body, 12.0, false),
-            FontKind::CaptionStrong => (body, 12.0, true),
+            FontKind::Caption => (small, 12.0, false),
+            FontKind::CaptionStrong => (small, 12.0, true),
             FontKind::Icon => ("Segoe Fluent Icons", 16.0, false),
         };
         let sz = custom_size.unwrap_or(default_sz);
@@ -1490,6 +1685,23 @@ impl Gfx {
             } else {
                 DWRITE_WORD_WRAPPING_NO_WRAP
             });
+            if wrap && !matches!(kind, FontKind::Icon) {
+                let sz = custom_size.unwrap_or(match kind {
+                    FontKind::Title => 28.0,
+                    FontKind::TitleSmall => 22.0,
+                    FontKind::Subtitle => 18.0,
+                    FontKind::Body | FontKind::BodyStrong => 14.0,
+                    FontKind::Caption | FontKind::CaptionStrong => 12.0,
+                    FontKind::Icon => 16.0,
+                });
+                let line_h = (sz * 1.42).round();
+                let baseline = (sz * 1.12).round();
+                let _ = layout.SetLineSpacing(
+                    DWRITE_LINE_SPACING_METHOD_UNIFORM,
+                    line_h,
+                    baseline,
+                );
+            }
             let _ = layout.SetTextAlignment(match halign {
                 TextAlign::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
                 TextAlign::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -1580,12 +1792,11 @@ impl Gfx {
         };
         unsafe {
             let b = self.set_brush(color);
-            self.dc.DrawTextLayout(
-                pt(r.x, r.y),
-                &layout,
-                b,
-                D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-            );
+            let mut opts = D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT;
+            if self.transform_depth.get() > 0 {
+                opts |= D2D1_DRAW_TEXT_OPTIONS_NO_SNAP;
+            }
+            self.dc.DrawTextLayout(pt(r.x, r.y), &layout, b, opts);
         }
     }
 
@@ -1817,6 +2028,32 @@ impl Gfx {
         self.draw_bitmap_rounded_mode(bmp, dst, rad, opacity, false);
     }
 
+    fn create_hq_bitmap_brush(
+        &self,
+        bmp: &ID2D1Bitmap,
+        b_props: &D2D1_BRUSH_PROPERTIES,
+    ) -> Option<ID2D1Brush> {
+        for mode in [
+            D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+            D2D1_INTERPOLATION_MODE_CUBIC,
+            D2D1_INTERPOLATION_MODE_LINEAR,
+        ] {
+            let bb_props = D2D1_BITMAP_BRUSH_PROPERTIES1 {
+                extendModeX: D2D1_EXTEND_MODE_CLAMP,
+                extendModeY: D2D1_EXTEND_MODE_CLAMP,
+                interpolationMode: mode,
+            };
+            if let Ok(bb) =
+                unsafe { self.dc.CreateBitmapBrush(bmp, Some(&bb_props), Some(b_props)) }
+            {
+                if let Ok(brush) = bb.cast::<ID2D1Brush>() {
+                    return Some(brush);
+                }
+            }
+        }
+        None
+    }
+
     pub fn draw_bitmap_cover_top_rounded(
         &self,
         bmp: &ID2D1Bitmap,
@@ -1832,13 +2069,8 @@ impl Gfx {
             return;
         }
         let scale = (dst.w / sz.width).max(dst.h / sz.height);
-        let ox = dst.x + (dst.w - sz.width * scale) * 0.5;
-        let oy = dst.y + (dst.h - sz.height * scale) * 0.5;
-        let bb_props = D2D1_BITMAP_BRUSH_PROPERTIES1 {
-            extendModeX: D2D1_EXTEND_MODE_CLAMP,
-            extendModeY: D2D1_EXTEND_MODE_CLAMP,
-            interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
-        };
+        let ox = (dst.w - sz.width * scale) * 0.5;
+        let oy = (dst.h - sz.height * scale) * 0.5;
         let b_props = D2D1_BRUSH_PROPERTIES {
             opacity: opacity.clamp(0.0, 1.0),
             transform: Matrix3x2 {
@@ -1850,12 +2082,15 @@ impl Gfx {
                 M32: oy,
             },
         };
-        if let Ok(bb) = unsafe { self.dc.CreateBitmapBrush(bmp, Some(&bb_props), Some(&b_props)) } {
-            if let Ok(brush) = bb.cast::<ID2D1Brush>() {
-                if let Some(geo) = self.create_corners_geo(dst, rad, rad, 0.0, 0.0) {
-                    unsafe {
-                        self.dc.FillGeometry(&geo, &brush, None);
-                    }
+        if let Some(brush) = self.create_hq_bitmap_brush(bmp, &b_props) {
+            if let Some(geo) = self.get_or_create_corners_geo(dst.w, dst.h, rad, rad, 0.0, 0.0) {
+                let mut prev = Matrix3x2::identity();
+                unsafe {
+                    self.dc.GetTransform(&mut prev);
+                    let combined = mul_m32(&Matrix3x2::translation(dst.x, dst.y), &prev);
+                    self.dc.SetTransform(&combined);
+                    self.dc.FillGeometry(&geo, &brush, None);
+                    self.dc.SetTransform(&prev);
                 }
             }
         }
@@ -1890,11 +2125,6 @@ impl Gfx {
         } else {
             Rect::new(ox, oy, draw_w, draw_h)
         };
-        let bb_props = D2D1_BITMAP_BRUSH_PROPERTIES1 {
-            extendModeX: D2D1_EXTEND_MODE_CLAMP,
-            extendModeY: D2D1_EXTEND_MODE_CLAMP,
-            interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
-        };
         let b_props = D2D1_BRUSH_PROPERTIES {
             opacity: opacity.clamp(0.0, 1.0),
             transform: Matrix3x2 {
@@ -1906,16 +2136,14 @@ impl Gfx {
                 M32: oy,
             },
         };
-        if let Ok(bb) = unsafe { self.dc.CreateBitmapBrush(bmp, Some(&bb_props), Some(&b_props)) } {
-            if let Ok(brush) = bb.cast::<ID2D1Brush>() {
-                let rr = D2D1_ROUNDED_RECT {
-                    rect: clip_dst.d2d(),
-                    radiusX: rad,
-                    radiusY: rad,
-                };
-                unsafe {
-                    self.dc.FillRoundedRectangle(&rr, &brush);
-                }
+        if let Some(brush) = self.create_hq_bitmap_brush(bmp, &b_props) {
+            let rr = D2D1_ROUNDED_RECT {
+                rect: clip_dst.d2d(),
+                radiusX: rad,
+                radiusY: rad,
+            };
+            unsafe {
+                self.dc.FillRoundedRectangle(&rr, &brush);
             }
         }
     }

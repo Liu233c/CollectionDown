@@ -555,6 +555,14 @@ impl MainWindow {
                     self.render();
                     LRESULT(0)
                 }
+                WM_ACTIVATE => {
+                    let active = (wparam.0 & 0xFFFF) != WA_INACTIVE as usize;
+                    if self.st.window_active != active {
+                        self.st.window_active = active;
+                        self.schedule_render();
+                    }
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                }
                 WM_SETTINGCHANGE => {
                     if settings::get().theme == "Default" {
                         self.apply_theme_to_window();
@@ -1086,6 +1094,7 @@ impl MainWindow {
             || self.st.ring_opacity.is_active(now)
             || self.st.ring_scale.is_active(now)
             || self.st.empty_filter_alpha.is_active(now)
+            || self.st.summary_text_w.is_active(now)
             || self.st.parsing
             || self.st.search_loading
             || self.st.card_enter_active
@@ -1106,6 +1115,7 @@ impl MainWindow {
     }
 
     fn draw_titlebar(&mut self, pal: &ThemePalette, w: f32) {
+        let active = self.st.window_active;
         // Left: App title + subtle version
         let title_x = 16.0f32;
         let app_title = "CollectionDown";
@@ -1113,12 +1123,22 @@ impl MainWindow {
             .gfx
             .measure_text(app_title, FontKind::Caption, Some(12.0), 200.0, false)
             .0;
+        let title_fg = if active {
+            pal.text_primary
+        } else {
+            pal.text_disabled
+        };
+        let ver_fg = if active {
+            pal.text_tertiary
+        } else {
+            with_alpha(pal.text_disabled, 0.75)
+        };
         self.gfx.draw_text(
             app_title,
             Rect::new(title_x, 0.0, (w - 240.0).max(120.0), TITLEBAR_H),
             FontKind::Caption,
             Some(12.0),
-            pal.text_primary,
+            title_fg,
             TextAlign::Left,
             VAlign::Center,
             false,
@@ -1129,7 +1149,7 @@ impl MainWindow {
             Rect::new(title_x + title_w + 8.0, 0.5, 60.0, TITLEBAR_H),
             FontKind::Caption,
             Some(11.0),
-            pal.text_tertiary,
+            ver_fg,
             TextAlign::Left,
             VAlign::Center,
             false,
@@ -1149,11 +1169,20 @@ impl MainWindow {
             self.gfx
                 .fill_round(set_r, 4.0, with_alpha(pal.subtle_hover, s_ht));
         }
-        self.gfx
-            .draw_glyph('\u{E713}', set_r, 13.0, pal.text_secondary);
+        let gear_fg = if active || s_prs {
+            pal.text_secondary
+        } else {
+            lerp_color(pal.text_disabled, pal.text_secondary, s_ht)
+        };
+        self.gfx.draw_glyph('\u{E713}', set_r, 13.0, gear_fg);
         self.hits.push(set_r, Action::OpenSettingsModal);
 
         // WinUI 3 Caption Buttons (_, □, ×)
+        let cap_rest_fg = if active {
+            pal.text_primary
+        } else {
+            pal.text_disabled
+        };
         for (r, act, ch, is_close) in [
             (min_r, Action::TitleMin, '\u{E921}', false),
             (
@@ -1176,13 +1205,16 @@ impl MainWindow {
                 } else {
                     (
                         rgba(196, 43, 28, (255.0 * ht).round() as u8),
-                        lerp_color(pal.text_primary, rgba(255, 255, 255, 255), ht),
+                        lerp_color(cap_rest_fg, rgba(255, 255, 255, 255), ht),
                     )
                 }
             } else if prs {
                 (pal.subtle_pressed, pal.text_primary)
             } else {
-                (with_alpha(pal.subtle_hover, ht), pal.text_primary)
+                (
+                    with_alpha(pal.subtle_hover, ht),
+                    lerp_color(cap_rest_fg, pal.text_primary, ht),
+                )
             };
             if bg.a > 0.005 {
                 self.gfx.fill_rect(r, bg);

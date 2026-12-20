@@ -263,6 +263,7 @@ pub struct ComboPopupState {
     pub open: Option<ComboKind>,
     pub last_kind: Option<ComboKind>,
     pub anchor: Rect,
+    pub locked_active_idx: Option<usize>,
     pub anim: PopupAnim,
 }
 
@@ -272,6 +273,7 @@ impl Default for ComboPopupState {
             open: None,
             last_kind: None,
             anchor: Rect::default(),
+            locked_active_idx: None,
             anim: PopupAnim::default(),
         }
     }
@@ -283,6 +285,7 @@ impl ComboPopupState {
         self.open = kind;
         if let Some(k) = kind {
             self.last_kind = Some(k);
+            self.locked_active_idx = None;
             self.anim.open_now(now);
         } else {
             self.anim.close_now(now);
@@ -317,6 +320,7 @@ pub struct AppState {
     pub evt_tx: Sender<AppEvent>,
     pub hwnd: windows::Win32::Foundation::HWND,
     pub is_dark: bool,
+    pub window_active: bool,
 
     // Startup & UI animations
     pub page_enter_y: Tween,
@@ -373,6 +377,8 @@ pub struct AppState {
     pub ring_scale: Tween,
     pub empty_filter_alpha: Tween,
     pub empty_filter_was_empty: bool,
+    pub summary_text_w: Tween,
+    pub summary_text_w_init: bool,
 
     // Embedded assets
     pub help_screenshot: Option<ID2D1Bitmap>,
@@ -428,6 +434,7 @@ impl AppState {
             evt_tx,
             hwnd,
             is_dark: crate::ui::theme::resolve_is_dark(),
+            window_active: true,
             page_enter_y: Tween::settled(0.0),
             page_enter_alpha: Tween::settled(1.0),
             startup_anim_start: None,
@@ -476,6 +483,8 @@ impl AppState {
             ring_scale: Tween::settled(0.86),
             empty_filter_alpha: Tween::settled(0.0),
             empty_filter_was_empty: false,
+            summary_text_w: Tween::settled(0.0),
+            summary_text_w_init: false,
             help_screenshot: None,
             no_image_bmp: None,
             search_keyword: String::new(),

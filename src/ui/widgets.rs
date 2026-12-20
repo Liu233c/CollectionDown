@@ -70,7 +70,7 @@ pub fn draw_button_corners(
             if !enabled {
                 (pal.control_disabled, pal.text_disabled)
             } else if is_prs {
-                (pal.accent_pressed, pal.accent_fg)
+                (pal.accent_pressed, with_alpha(pal.accent_fg, 0.70))
             } else {
                 (lerp_color(pal.accent, pal.accent_hover, ht), pal.accent_fg)
             }
@@ -85,10 +85,12 @@ pub fn draw_button_corners(
             };
             (
                 b,
-                if enabled {
-                    pal.text_primary
-                } else {
+                if !enabled {
                     pal.text_disabled
+                } else if is_prs {
+                    pal.text_secondary
+                } else {
+                    pal.text_primary
                 },
             )
         }
@@ -100,10 +102,12 @@ pub fn draw_button_corners(
             } else {
                 lerp_color(pal.control_bg, pal.danger_bg, ht)
             },
-            if enabled {
-                pal.danger_fg
-            } else {
+            if !enabled {
                 pal.text_disabled
+            } else if is_prs {
+                with_alpha(pal.danger_fg, 0.75)
+            } else {
+                pal.danger_fg
             },
         ),
         BtnStyle::Standard => (
@@ -114,10 +118,12 @@ pub fn draw_button_corners(
             } else {
                 lerp_color(pal.control_bg, pal.control_hover, ht)
             },
-            if enabled {
-                pal.text_primary
-            } else {
+            if !enabled {
                 pal.text_disabled
+            } else if is_prs {
+                pal.text_secondary
+            } else {
+                pal.text_primary
             },
         ),
     };
@@ -135,61 +141,89 @@ pub fn draw_button_corners(
         let radius = corners.0;
         if style == BtnStyle::Accent {
             gfx.fill_round(rect, radius, bg);
-            if enabled {
+            if enabled && !is_prs {
                 gfx.stroke_accent_elevation(rect, radius, pal);
+            } else if !enabled {
+                gfx.stroke_round(rect, radius, 1.0, pal.control_border);
+            }
+        } else {
+            gfx.fill_round(rect.inset(0.5), (radius - 0.5).max(0.0), bg);
+            if is_prs || !enabled {
+                gfx.stroke_round(rect, radius, 1.0, pal.control_border);
             } else {
                 gfx.stroke_control_elevation(rect, radius, pal);
             }
-        } else {
-            gfx.fill_round(rect.inset(1.0), (radius - 1.0).max(0.0), bg);
-            gfx.stroke_control_elevation(rect, radius, pal);
         }
     } else if style == BtnStyle::Accent {
         gfx.fill_round_corners(rect, corners.0, corners.1, corners.2, corners.3, bg);
-        gfx.stroke_elevation_corners(rect, corners, enabled, pal);
+        if enabled && !is_prs {
+            gfx.stroke_elevation_corners(rect, corners, true, pal);
+        } else if !enabled {
+            gfx.stroke_round_corners(
+                rect,
+                corners.0,
+                corners.1,
+                corners.2,
+                corners.3,
+                1.0,
+                pal.control_border,
+            );
+        }
     } else {
         let il = if corners.0 > 0.05 || corners.3 > 0.05 {
-            1.0
+            0.5
         } else {
             0.0
         };
         let ir_pad = if corners.1 > 0.05 || corners.2 > 0.05 {
-            1.0
+            0.5
         } else {
             0.0
         };
         let ir = Rect::new(
             rect.x + il,
-            rect.y + 1.0,
+            rect.y + 0.5,
             (rect.w - il - ir_pad).max(0.0),
-            (rect.h - 2.0).max(0.0),
+            (rect.h - 1.0).max(0.0),
         );
         gfx.fill_round_corners(
             ir,
-            (corners.0 - 1.0).max(0.0),
-            (corners.1 - 1.0).max(0.0),
-            (corners.2 - 1.0).max(0.0),
-            (corners.3 - 1.0).max(0.0),
+            (corners.0 - 0.5).max(0.0),
+            (corners.1 - 0.5).max(0.0),
+            (corners.2 - 0.5).max(0.0),
+            (corners.3 - 0.5).max(0.0),
             bg,
         );
-        gfx.stroke_elevation_corners(rect, corners, false, pal);
+        if is_prs || !enabled {
+            gfx.stroke_round_corners(
+                rect,
+                corners.0,
+                corners.1,
+                corners.2,
+                corners.3,
+                1.0,
+                pal.control_border,
+            );
+        } else {
+            gfx.stroke_elevation_corners(rect, corners, false, pal);
+        }
     }
 
     match (icon, label.is_empty()) {
         (Some(ch), true) => {
-            gfx.draw_glyph(ch, rect, 13.0, fg);
+            gfx.draw_glyph(ch, rect, 14.0, fg);
         }
         (Some(ch), false) => {
             let (tw, _) = gfx.measure_text(label, FontKind::Body, None, rect.w - 28.0, false);
-            let total = 14.0 + 6.0 + tw;
-            let start_x = rect.x + ((rect.w - total) * 0.5).max(8.0);
-            gfx.draw_glyph(ch, Rect::new(start_x, rect.y, 14.0, rect.h), 12.5, fg);
+            let total = 14.0 + 8.0 + tw;
+            let start_x = rect.x + ((rect.w - total) * 0.5).max(10.0);
+            gfx.draw_glyph(ch, Rect::new(start_x, rect.y, 14.0, rect.h), 13.0, fg);
             gfx.draw_text(
                 label,
                 Rect::new(
-                    start_x + 20.0,
+                    start_x + 22.0,
                     rect.y,
-                    (rect.right() - start_x - 24.0).max(10.0),
+                    (rect.right() - start_x - 26.0).max(10.0),
                     rect.h,
                 ),
                 FontKind::Body,
@@ -249,7 +283,7 @@ pub fn draw_toggle_switch(
     if !label.is_empty() {
         gfx.draw_text(
             label,
-            Rect::new(rect.x, rect.y, (track.x - rect.x - 10.0).max(20.0), rect.h),
+            Rect::new(rect.x, rect.y, (track.x - rect.x - 12.0).max(20.0), rect.h),
             FontKind::Body,
             None,
             if enabled {
@@ -264,21 +298,25 @@ pub fn draw_toggle_switch(
         );
     }
 
-    let off_bg = if enabled {
-        lerp_color(pal.control_bg, pal.subtle_hover, hover_t)
-    } else {
+    let off_bg = if !enabled {
         pal.control_disabled
+    } else if is_prs {
+        pal.control_pressed
+    } else {
+        lerp_color(pal.control_alt_bg, pal.subtle_hover, hover_t)
     };
-    let on_bg = if enabled {
-        lerp_color(pal.accent, pal.accent_hover, hover_t)
-    } else {
+    let on_bg = if !enabled {
         pal.control_disabled
+    } else if is_prs {
+        pal.accent_pressed
+    } else {
+        lerp_color(pal.accent, pal.accent_hover, hover_t)
     };
     let track_bg = lerp_color(off_bg, on_bg, pos);
-    gfx.fill_round(track, 10.0, track_bg);
+    gfx.fill_round(track.inset(0.5), 9.5, track_bg);
     if pos < 0.999 || !enabled {
         let border_c = if enabled {
-            with_alpha(pal.text_tertiary, 1.0 - pos)
+            with_alpha(pal.control_strong_border, 1.0 - pos)
         } else {
             pal.text_disabled
         };
@@ -286,8 +324,9 @@ pub fn draw_toggle_switch(
     }
 
     let cy = track.y + 10.0;
+    let off_knob = lerp_color(pal.text_secondary, pal.text_primary, hover_t * 0.5);
     let knob_col = if enabled {
-        lerp_color(pal.text_secondary, pal.accent_fg, pos)
+        lerp_color(off_knob, pal.accent_fg, pos)
     } else {
         pal.text_disabled
     };
@@ -309,7 +348,7 @@ pub fn draw_toggle_switch(
     }
 }
 
-/// WinUI 3 CheckBox (18x18 rounded 4px box + pop + progressive vector checkmark + label)
+/// WinUI 3 CheckBox (20x20 rounded 4px box + pop + progressive vector checkmark + label)
 #[allow(clippy::too_many_arguments)]
 pub fn draw_checkbox(
     gfx: &mut Gfx,
@@ -332,23 +371,33 @@ pub fn draw_checkbox(
     let is_prs = enabled && pressed == Some(&action);
     let ct = check_t.clamp(0.0, 1.0);
 
-    let box_sz = 18.0f32;
+    let box_sz = 20.0f32;
     let base_cx = rect.x + box_sz * 0.5;
     let base_cy = rect.y + rect.h * 0.5;
     let pop = if enabled && checked {
-        1.0 + 0.14 * (std::f32::consts::PI * ct).sin()
+        1.0 + 0.12 * (std::f32::consts::PI * ct).sin()
     } else {
         1.0
     };
     let sz = box_sz * pop;
     let bx = Rect::new(base_cx - sz * 0.5, base_cy - sz * 0.5, sz, sz);
 
+    let alt_hover = if pal.is_dark {
+        rgba(0xFF, 0xFF, 0xFF, 0x0B)
+    } else {
+        rgba(0x00, 0x00, 0x00, 0x09)
+    };
+    let alt_pressed = if pal.is_dark {
+        rgba(0xFF, 0xFF, 0xFF, 0x12)
+    } else {
+        rgba(0x00, 0x00, 0x00, 0x0E)
+    };
     let unchecked_bg = if !enabled {
         pal.control_disabled
     } else if is_prs {
-        pal.control_pressed
+        alt_pressed
     } else {
-        lerp_color(pal.control_alt_bg, pal.control_hover, ht)
+        lerp_color(pal.control_alt_bg, alt_hover, ht)
     };
     let checked_bg = if !enabled {
         pal.control_disabled
@@ -357,13 +406,15 @@ pub fn draw_checkbox(
     } else {
         lerp_color(pal.accent, pal.accent_hover, ht)
     };
-    gfx.fill_round(bx, 4.0 * pop, lerp_color(unchecked_bg, checked_bg, ct));
+    gfx.fill_round(bx.inset(0.5), (4.0 * pop - 0.5).max(0.0), lerp_color(unchecked_bg, checked_bg, ct));
 
-    if ct < 0.99 || !enabled {
+    if ct < 0.99 || (!enabled && !checked) {
         let bd_base = if !enabled {
             pal.text_disabled
+        } else if is_prs {
+            with_alpha(pal.control_strong_border, 0.75)
         } else {
-            lerp_color(pal.control_strong_border, pal.text_primary, ht * 0.5)
+            lerp_color(pal.control_strong_border, pal.text_primary, ht * 0.35)
         };
         let bd_a = if enabled { 1.0 - ct } else { 1.0 };
         gfx.stroke_round(bx, 4.0 * pop, 1.0, with_alpha(bd_base, bd_a));
@@ -371,15 +422,17 @@ pub fn draw_checkbox(
 
     let stroke_p = ((ct - 0.14) / 0.86).clamp(0.0, 1.0);
     if stroke_p > 0.01 {
-        let mark_base = if enabled {
-            pal.accent_fg
-        } else {
+        let mark_base = if !enabled {
             pal.text_disabled
+        } else if is_prs {
+            with_alpha(pal.accent_fg, 0.70)
+        } else {
+            pal.accent_fg
         };
         let mark_c = with_alpha(mark_base, stroke_p.min(0.35) / 0.35);
-        let p0 = (base_cx - 4.0 * pop, base_cy + 0.2 * pop);
-        let p1 = (base_cx - 1.2 * pop, base_cy + 3.0 * pop);
-        let p2 = (base_cx + 4.3 * pop, base_cy - 2.8 * pop);
+        let p0 = (base_cx - 4.4 * pop, base_cy + 0.2 * pop);
+        let p1 = (base_cx - 1.3 * pop, base_cy + 3.3 * pop);
+        let p2 = (base_cx + 4.7 * pop, base_cy - 3.1 * pop);
         let s1 = (stroke_p / 0.38).clamp(0.0, 1.0);
         let m1 = (p0.0 + (p1.0 - p0.0) * s1, p0.1 + (p1.1 - p0.1) * s1);
         gfx.draw_line_round(p0, m1, 1.8, mark_c);
@@ -418,7 +471,7 @@ pub fn draw_checkbox(
     }
 }
 
-/// WinUI 3 ProgressBar (3px rounded rail + accent fill or indeterminate sweep)
+/// WinUI 3 ProgressBar (1px subtle rail + 3px rounded accent fill pill)
 pub fn draw_progress_bar(
     gfx: &Gfx,
     pal: &ThemePalette,
@@ -427,10 +480,14 @@ pub fn draw_progress_bar(
     accent_color: Option<D2D1_COLOR_F>,
     elapsed_sec: f32,
 ) {
+    let rail_y = rect.y + (rect.h - 1.0) * 0.5;
+    gfx.fill_round(
+        Rect::new(rect.x, rail_y, rect.w, 1.0),
+        0.5,
+        with_alpha(pal.control_strong_border, 0.45),
+    );
     let track_h = 3.0f32;
     let ty = rect.y + (rect.h - track_h) * 0.5;
-    let track = Rect::new(rect.x, ty, rect.w, track_h);
-    gfx.fill_round(track, 1.5, pal.divider);
 
     let fill_col = accent_color.unwrap_or(pal.accent);
     if let Some(p) = progress {
@@ -484,12 +541,12 @@ pub fn draw_text_box(
         lerp_color(pal.control_bg, pal.control_hover, ht)
     };
 
-    gfx.fill_round(rect.inset(1.0), 3.0, bg);
+    gfx.fill_round(rect.inset(0.5), 3.5, bg);
 
     if focused {
         gfx.stroke_round(rect, 4.0, 1.0, pal.control_border);
-        let bar = Rect::new(rect.x + 1.0, rect.bottom() - 2.0, rect.w - 2.0, 2.0);
-        gfx.fill_round(bar, 1.0, pal.accent);
+        let bar = Rect::new(rect.x + 0.5, rect.bottom() - 2.0, rect.w - 1.0, 2.0);
+        gfx.fill_round_corners(bar, 0.0, 0.0, 3.5, 3.5, pal.accent);
     } else {
         gfx.stroke_textbox_elevation(rect, 4.0, pal);
     }
@@ -605,17 +662,17 @@ pub fn draw_settings_card_frame(
         .map(|a| hits.hover_factor(hovered, a))
         .unwrap_or(0.0);
     let bg = lerp_color(pal.card_bg, pal.control_hover, ht);
-    gfx.fill_round(rect, 4.0, bg);
+    gfx.fill_round(rect.inset(0.5), 3.5, bg);
     gfx.stroke_round(rect, 4.0, 1.0, pal.card_border);
 
     gfx.draw_glyph(
         icon,
-        Rect::new(rect.x + 18.0, rect.y, 20.0, rect.h),
+        Rect::new(rect.x + 16.0, rect.y, 20.0, rect.h),
         18.0,
         pal.text_primary,
     );
-    let text_x = rect.x + 56.0;
-    let text_w = (rect.w - 56.0 - control_w - 24.0).max(60.0);
+    let text_x = rect.x + 52.0;
+    let text_w = (rect.w - 52.0 - control_w - 20.0).max(60.0);
     if desc.is_empty() {
         gfx.draw_text(
             title,
@@ -629,7 +686,7 @@ pub fn draw_settings_card_frame(
             true,
         );
     } else {
-        let pair_top = rect.y + (rect.h - 40.0) * 0.5;
+        let pair_top = rect.y + (rect.h - 38.0) * 0.5;
         gfx.draw_text(
             title,
             Rect::new(text_x, pair_top, text_w, 20.0),
@@ -643,7 +700,7 @@ pub fn draw_settings_card_frame(
         );
         gfx.draw_text(
             desc,
-            Rect::new(text_x, pair_top + 22.0, text_w, 18.0),
+            Rect::new(text_x, pair_top + 21.0, text_w, 17.0),
             FontKind::Caption,
             None,
             pal.text_secondary,
@@ -686,24 +743,39 @@ pub fn draw_badge(
     );
 }
 
-/// Authentic WinUI 3 thin overlay scrollbar thumb
+/// Authentic WinUI 3 thin overlay scrollbar thumb (expands on gutter hover)
 pub fn draw_scrollbar(
     gfx: &Gfx,
     pal: &ThemePalette,
     viewport: Rect,
     scroll: f32,
     scroll_max: f32,
+    mouse_pos: Option<(f32, f32)>,
 ) {
     if scroll_max <= 1.0 || viewport.h <= 40.0 {
         return;
     }
+    let gutter = Rect::new(viewport.right() - 14.0, viewport.y, 14.0, viewport.h);
+    let hovered = mouse_pos.is_some_and(|(mx, my)| gutter.contains(mx, my));
     let track_h = (viewport.h - 12.0).max(20.0);
     let total_h = viewport.h + scroll_max;
     let thumb_h = ((viewport.h / total_h) * track_h).clamp(28.0, track_h);
     let ratio = (scroll / scroll_max).clamp(0.0, 1.0);
     let thumb_y = viewport.y + 6.0 + ratio * (track_h - thumb_h);
-    let thumb = Rect::new(viewport.right() - 6.0, thumb_y, 3.5, thumb_h);
-    gfx.fill_round(thumb, 1.75, with_alpha(pal.text_tertiary, 0.55));
+    if hovered {
+        let track = Rect::new(viewport.right() - 10.0, viewport.y + 4.0, 8.0, viewport.h - 8.0);
+        let track_col = if pal.is_dark {
+            rgba(0xFF, 0xFF, 0xFF, 0x0C)
+        } else {
+            rgba(0x00, 0x00, 0x00, 0x08)
+        };
+        gfx.fill_round(track, 4.0, track_col);
+        let thumb = Rect::new(viewport.right() - 9.0, thumb_y, 6.0, thumb_h);
+        gfx.fill_round(thumb, 3.0, with_alpha(pal.text_secondary, 0.72));
+    } else {
+        let thumb = Rect::new(viewport.right() - 5.5, thumb_y, 3.0, thumb_h);
+        gfx.fill_round(thumb, 1.5, with_alpha(pal.text_tertiary, 0.50));
+    }
 }
 
 /// WinUI 3 Segmented Control with sliding active indicator + bottom accent pill
@@ -720,7 +792,7 @@ pub fn draw_segmented_control(
     actions: &[Action],
 ) {
     let n = labels.len().max(1);
-    gfx.fill_round(rect.inset(1.0), 3.0, pal.control_alt_bg);
+    gfx.fill_round(rect.inset(0.5), 3.5, pal.control_alt_bg);
     gfx.stroke_round(rect, 4.0, 1.0, pal.seg_border);
 
     let seg_w = rect.w / n as f32;
@@ -741,20 +813,15 @@ pub fn draw_segmented_control(
         rect.h,
     );
     let sel_bg = if pal.is_dark {
-        rgba(0xFF, 0xFF, 0xFF, 0x0C)
+        pal.control_bg
     } else {
-        rgba(0xFF, 0xFF, 0xFF, 0xE6)
+        rgba(0xFF, 0xFF, 0xFF, 0xF0)
     };
-    let sel_border = if pal.is_dark {
-        rgba(0xFF, 0xFF, 0xFF, 0x16)
-    } else {
-        pal.control_border
-    };
-    gfx.fill_round(sel_r.inset(1.0), 3.0, sel_bg);
-    gfx.stroke_round(sel_r, 4.0, 1.0, sel_border);
+    gfx.fill_round(sel_r.inset(0.5), 3.5, sel_bg);
+    gfx.stroke_control_elevation(sel_r, 4.0, pal);
 
     let pill_w = 16.0f32;
-    let pill_r = Rect::new(sel_r.cx() - pill_w * 0.5, rect.bottom() - 4.5, pill_w, 3.0);
+    let pill_r = Rect::new(sel_r.cx() - pill_w * 0.5, rect.bottom() - 3.5, pill_w, 3.0);
     gfx.fill_round(pill_r, 1.5, pal.accent);
 
     for (i, (&lbl, act)) in labels.iter().zip(actions.iter()).enumerate() {
