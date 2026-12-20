@@ -1107,6 +1107,12 @@ impl MainWindow {
             || self.st.combo_popup.anim.is_animating(now)
             || self.st.growl.is_animating(now)
             || self.st.images.any_fading_in(now)
+            || (self.st.parsed.is_none()
+                && !self.st.parsing
+                && self.st.modal.is_none()
+                && self.st.empty_arrow_start.is_some_and(|t0| {
+                    now.saturating_duration_since(t0) < Duration::from_millis(1650)
+                }))
             || any_loading_img
             || any_indeterminate_dl;
 

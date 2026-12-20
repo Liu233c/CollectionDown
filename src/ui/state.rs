@@ -377,6 +377,7 @@ pub struct AppState {
     pub ring_scale: Tween,
     pub empty_filter_alpha: Tween,
     pub empty_filter_was_empty: bool,
+    pub empty_arrow_start: Option<Instant>,
     pub summary_text_w: Tween,
     pub summary_text_w_init: bool,
 
@@ -483,6 +484,7 @@ impl AppState {
             ring_scale: Tween::settled(0.86),
             empty_filter_alpha: Tween::settled(0.0),
             empty_filter_was_empty: false,
+            empty_arrow_start: None,
             summary_text_w: Tween::settled(0.0),
             summary_text_w_init: false,
             help_screenshot: None,

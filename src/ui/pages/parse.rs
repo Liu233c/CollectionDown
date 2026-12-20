@@ -202,7 +202,7 @@ fn draw_left_pane(
     }
 
     if st.parsed.is_none() {
-        draw_minimal_empty(gfx, st, hits, pal, area);
+        draw_minimal_empty(gfx, st, hits, pal, area, now);
         return;
     }
 
@@ -1518,14 +1518,15 @@ fn draw_minimal_empty(
     hits: &mut HitRegistry,
     pal: &ThemePalette,
     area: Rect,
+    now: Instant,
 ) {
     st.gallery_scroll_max = 0.0;
     st.gallery_scroll = 0.0;
 
-    let shot_w = (area.w - 72.0).clamp(220.0, 320.0);
-    let shot_h = (shot_w * 0.60).min((area.h - 190.0).max(110.0));
+    let shot_w = (area.w - 72.0).clamp(220.0, 330.0);
+    let shot_h = (shot_w * (834.0 / 1199.0)).min((area.h - 178.0).max(120.0));
     let block_h = 26.0 + 8.0 + 22.0 + 18.0 + shot_h + 22.0 + 34.0;
-    let top = area.y + ((area.h - block_h) * 0.5).max(20.0);
+    let top = area.y + ((area.h - block_h) * 0.5).max(16.0);
 
     gfx.draw_text(
         "搜索收藏集 / 个性装扮，或选择分享二维码",
@@ -1553,6 +1554,98 @@ fn draw_minimal_empty(
     let shot_r = Rect::new(area.cx() - shot_w * 0.5, top + 66.0, shot_w, shot_h);
     if let Some(ref bmp) = st.help_screenshot {
         gfx.draw_bitmap_cover_rounded(bmp, shot_r, 8.0, 1.0);
+
+        // One-shot lively entrance arrow + pulse ring pointing at "保存至本地" icon
+        let sz = unsafe { bmp.GetSize() };
+        if sz.width > 1.0 && sz.height > 1.0 {
+            let scale = (shot_r.w / sz.width).max(shot_r.h / sz.height);
+            let ox = shot_r.x + (shot_r.w - sz.width * scale) * 0.5;
+            let oy = shot_r.y + (shot_r.h - sz.height * scale) * 0.5;
+            let icon_cx = ox + sz.width * 0.1168 * scale;
+            let icon_cy = oy + sz.height * 0.4808 * scale;
+            let icon_r = sz.width * 0.0580 * scale;
+
+            let start = *st.empty_arrow_start.get_or_insert(now);
+            let elapsed = now.saturating_duration_since(start).as_secs_f32();
+            // 0.18s subtle delay after window reveal; total animation ends at 1.65s
+            let t = (elapsed - 0.18).max(0.0);
+            let arrow_alpha = (t / 0.24).clamp(0.0, 1.0);
+            let travel = if t < 0.42 {
+                // Glide in & tap toward the save button
+                let u = crate::ui::anim::cubic_bezier_y(0.22, 1.0, 0.36, 1.0, t / 0.42);
+                -18.0 + 21.5 * u // -18.0 -> +3.5
+            } else if t < 0.88 {
+                // Soft elastic settle back to crisp resting point (0.0)
+                let u = crate::ui::anim::cubic_bezier_y(0.35, 0.0, 0.25, 1.0, (t - 0.42) / 0.46);
+                3.5 * (1.0 - u)
+            } else {
+                0.0
+            };
+
+            gfx.push_clip(shot_r.inset(1.0));
+
+            // One-shot subtle pulse ring triggered as the arrow taps the save icon
+            let rt = (t - 0.32) / 0.90;
+            if (0.0..1.0).contains(&rt) {
+                let ease_r = 1.0 - (1.0 - rt).powi(3);
+                let ring_r = icon_r + 1.5 + ease_r * 12.0;
+                let ring_a = (1.0 - rt).powi(2) * 0.85;
+                let ring_rect = Rect::new(
+                    icon_cx - ring_r,
+                    icon_cy - ring_r,
+                    ring_r * 2.0,
+                    ring_r * 2.0,
+                );
+                gfx.stroke_round(
+                    ring_rect,
+                    ring_r,
+                    1.8,
+                    with_alpha(rgba(0x70, 0xD3, 0xFF, 0xFF), ring_a),
+                );
+            }
+
+            if arrow_alpha > 0.01 {
+                // Sleek diagonal vector arrow (top-right -> bottom-left toward save icon)
+                let ux = -0.7071f32;
+                let uy = 0.7071f32;
+                let base_dist = icon_r + 6.5;
+                let tip_x = icon_cx - ux * (base_dist - travel);
+                let tip_y = icon_cy - uy * (base_dist - travel);
+                let shaft_len = (shot_r.w * 0.105).clamp(24.0, 34.0);
+                let tail_x = tip_x - ux * shaft_len;
+                let tail_y = tip_y - uy * shaft_len;
+
+                let wing = (shot_r.w * 0.036).clamp(9.0, 12.5);
+                let cos_a = 0.7431f32; // ~42 deg
+                let sin_a = 0.6691f32;
+                let bx = -ux;
+                let by = -uy;
+                let w1 = (
+                    tip_x + (bx * cos_a - by * sin_a) * wing,
+                    tip_y + (bx * sin_a + by * cos_a) * wing,
+                );
+                let w2 = (
+                    tip_x + (bx * cos_a + by * sin_a) * wing,
+                    tip_y + (-bx * sin_a + by * cos_a) * wing,
+                );
+
+                let stroke_w = (shot_r.w * 0.016).clamp(4.0, 5.4);
+                let shadow_c = with_alpha(rgba(0x00, 0x00, 0x00, 0x9A), arrow_alpha);
+                let arrow_c = with_alpha(rgba(0xFF, 0xFF, 0xFF, 0xF5), arrow_alpha);
+                let sd = 2.0f32;
+
+                gfx.draw_line_round((tail_x, tail_y + sd), (tip_x, tip_y + sd), stroke_w + 1.2, shadow_c);
+                gfx.draw_line_round((tip_x, tip_y + sd), (w1.0, w1.1 + sd), stroke_w + 1.2, shadow_c);
+                gfx.draw_line_round((tip_x, tip_y + sd), (w2.0, w2.1 + sd), stroke_w + 1.2, shadow_c);
+
+                gfx.draw_line_round((tail_x, tail_y), (tip_x, tip_y), stroke_w, arrow_c);
+                gfx.draw_line_round((tip_x, tip_y), w1, stroke_w, arrow_c);
+                gfx.draw_line_round((tip_x, tip_y), w2, stroke_w, arrow_c);
+            }
+
+            gfx.pop_clip();
+        }
+
         gfx.stroke_round(shot_r, 8.0, 1.0, pal.card_border);
     }
 
